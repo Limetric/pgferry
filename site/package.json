@@ -11,11 +11,11 @@
   },
   "dependencies": {
     "@astrojs/starlight": "0.43.2",
-    "@fontsource/fraunces": "5.3.0",
-    "@fontsource/ibm-plex-mono": "5.3.0",
-    "@fontsource/ibm-plex-sans": "5.3.0",
+    "@fontsource/fraunces": "5.3.1",
+    "@fontsource/ibm-plex-mono": "5.3.2",
+    "@fontsource/ibm-plex-sans": "5.3.1",
     "@plausible-analytics/tracker": "0.4.7",
     "@vercel/speed-insights": "2.1.1",
-    "astro": "7.4.14"
+    "astro": "7.5.0"
   }
 }
