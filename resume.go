@@ -57,11 +57,16 @@ VALUES ($1, $2, $3, $4, $5, $6)`, l.ident()),
 }
 
 // restore replaces the progress in state with what the target committed. The
-// file is written after the fact and in batches, so it can lag behind. Planned
-// key ranges are kept, to detect a source that changed between runs.
+// file is written after the fact and in batches, so it can lag behind. What was
+// planned is kept: key ranges to detect a source that changed between runs, and
+// chunk counts to report progress against.
 func (l *resumeLedger) restore(ctx context.Context, pool *pgxpool.Pool, state *CheckpointState) error {
 	for name, tc := range state.Tables {
-		state.Tables[name] = &TableCheckpoint{CompletedChunks: make(map[int]ChunkResult), KeyRange: tc.KeyRange}
+		state.Tables[name] = &TableCheckpoint{
+			ChunkCount:      tc.ChunkCount,
+			CompletedChunks: make(map[int]ChunkResult),
+			KeyRange:        tc.KeyRange,
+		}
 	}
 
 	rows, err := pool.Query(ctx, fmt.Sprintf(

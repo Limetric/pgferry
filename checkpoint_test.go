@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -929,7 +930,7 @@ func TestCheckpointRecordsChunkBoundsAndKeyRange(t *testing.T) {
 	path := filepath.Join(dir, "checkpoint.json")
 
 	state := newCheckpointState()
-	state.recordKeyRange("orders", 1, 250)
+	state.recordPlan("orders", 1, 250, 3)
 	state.recordChunk("orders", Chunk{Index: 0, LowerBound: 1, UpperBound: 101}, 100, 3)
 	if err := saveCheckpoint(path, state); err != nil {
 		t.Fatalf("save: %v", err)
@@ -1143,5 +1144,35 @@ func TestBeginFullTableIsDurableEvenWhileAnotherFlushIsInProgress(t *testing.T) 
 	}
 	if loaded == nil || loaded.Tables["events"] == nil || !loaded.Tables["events"].InFlight {
 		t.Fatal("the in-flight marker was not durable while another flush was in progress")
+	}
+}
+
+func TestCheckpointKeepsPlannedChunkCount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint.json")
+	chunks := planChunks(1, 250, 100)
+
+	// The order of a real run: the plan is registered first, then the chunks.
+	mgr, err := newPersistentCheckpointManager(path, nil)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	if err := mgr.PrepareTablePlan("orders", 1, 250, chunks); err != nil {
+		t.Fatalf("PrepareTablePlan: %v", err)
+	}
+	mgr.RecordChunk("orders", chunks[0], 100, len(chunks))
+	if err := mgr.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	state, err := loadCheckpoint(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	var out bytes.Buffer
+	if err := writeCheckpointStatusText(&out, path, state); err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if want := "chunks_completed: 1/3"; !strings.Contains(out.String(), want) {
+		t.Fatalf("status missing %q:\n%s", want, out.String())
 	}
 }
