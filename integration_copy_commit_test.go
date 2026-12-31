@@ -186,7 +186,7 @@ dsn = %q
 				return
 			}
 			err = runMigrationFromConfigExpectError(t, cfgPath)
-			if !strings.Contains(err.Error(), "empty the target table") {
+			if !strings.Contains(err.Error(), "all target tables") {
 				t.Fatalf("resume error = %v, want a refusal", err)
 			}
 			if got := rows(); got != 2 {

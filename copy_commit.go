@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,7 +21,8 @@ type uncertainCommitError struct{ err error }
 
 func (e *uncertainCommitError) Error() string {
 	return fmt.Sprintf("the commit failed without saying whether it took effect, so these rows may or may not be loaded; "+
-		"before running again, check the target table and empty it (or recreate the schema) if they are there: %v", e.err)
+		"a new run loads every table again, so first return the target tables of this migration to their state before it "+
+		"(or drop the schema it created): %v", e.err)
 }
 
 func (e *uncertainCommitError) Unwrap() error { return e.err }
@@ -33,7 +35,8 @@ func commitCopy(ctx context.Context, tx pgx.Tx) error {
 
 // commitRolledBack reports whether a failed commit is known to have committed
 // nothing: it was never sent, or the server answered that the transaction failed.
-// A FATAL error says only that the session ended, which can follow the commit.
+// A FATAL error says only that the session ended, which can follow the commit,
+// and a connection exception (class 08) or 40003 says the outcome is unknown.
 func commitRolledBack(err error) bool {
 	if errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
 		return true
@@ -46,7 +49,7 @@ func commitRolledBack(err error) bool {
 	if severity == "" {
 		severity = pgErr.Severity
 	}
-	return severity == "ERROR"
+	return severity == "ERROR" && !strings.HasPrefix(pgErr.Code, "08") && pgErr.Code != "40003"
 }
 
 // noteUncertainCommit marks the table so that a resume does not copy it again.

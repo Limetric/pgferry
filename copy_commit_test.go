@@ -19,6 +19,8 @@ func TestCommitRolledBack(t *testing.T) {
 		want bool
 	}{
 		{name: "server error", err: &pgconn.PgError{Severity: "ERROR", Code: "40001"}, want: true},
+		{name: "resolution unknown", err: &pgconn.PgError{Severity: "ERROR", Code: "08007"}, want: false},
+		{name: "completion unknown", err: &pgconn.PgError{Severity: "ERROR", Code: "40003"}, want: false},
 		{name: "commit turned into rollback", err: pgx.ErrTxCommitRollback, want: true},
 		{name: "session ended", err: &pgconn.PgError{Severity: "FATAL", Code: "57P01"}, want: false},
 		{name: "localized session end", err: &pgconn.PgError{Severity: "FATALE", SeverityUnlocalized: "FATAL"}, want: false},
@@ -58,6 +60,11 @@ func TestResumeRefusesTableWithUncertainCommit(t *testing.T) {
 	noteUncertainCommit(first, "logs", uncertain)
 	noteUncertainCommit(first, "events", uncertain)
 	noteUncertainCommit(first, "users", io.EOF)
+	// The mark is on disk at once, in case the process dies before it winds down.
+	saved, err := loadCheckpoint(path)
+	if err != nil || saved.Tables["events"] == nil || !saved.Tables["events"].InFlight {
+		t.Fatalf("checkpoint after marking = %+v, %v, want events marked", saved, err)
+	}
 	first.ClearInFlight()
 	if err := first.Flush(); err != nil {
 		t.Fatalf("flush: %v", err)
@@ -71,7 +78,7 @@ func TestResumeRefusesTableWithUncertainCommit(t *testing.T) {
 		"logs":   next.BeginFullTable("logs"),
 		"events": next.PrepareTablePlan("events", 1, 4, chunks),
 	} {
-		if got == nil || !strings.Contains(got.Error(), "empty the target table") {
+		if got == nil || !strings.Contains(got.Error(), "all target tables") {
 			t.Errorf("resume of %s: error = %v, want a refusal", table, got)
 		}
 	}
