@@ -142,7 +142,7 @@ Important details:
 
 - writes are atomic
 - progress flushes are batched
-- a checkpoint is deleted automatically after a successful migration
+- a checkpoint is deleted automatically once the data load succeeds, so later steps are [not resumable](/operations/when-resume-is-worth-it/#what-resume-covers)
 - old or incompatible checkpoints are rejected instead of reused unsafely
 - `pgferry checkpoint status migration.toml` prints the stored table/chunk progress and compatibility summary without connecting to any database
 

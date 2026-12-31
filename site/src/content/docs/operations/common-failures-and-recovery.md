@@ -12,13 +12,14 @@ description: Recover from common pgferry failures — unsupported types, FK erro
 | `data_only` reports no sequence found for an auto-increment column | give the column a `DEFAULT nextval(...)` on the target schema's sequence or define it as identity, then rerun |
 | FK creation fails | inspect orphan data or use `before_fk` hooks |
 | missing extension | install the extension or change the mapping |
-| interrupted long run | rerun with the same config if `resume = true` |
+| interrupted data load | rerun with the same config if `resume = true` |
+| failure after the data load (hooks, keys, indexes, foreign keys) | fix the cause, drop the schema that run created, and migrate again |
 | dropped connection mid-copy | pgferry retries the affected chunk automatically; if it still fails, rerun with `resume = true` |
 | broken semantic object after migration | recreate it with hooks or separate DDL |
 
 ## Interrupting a run
 
-Press `Ctrl+C` (or send `SIGTERM`) to stop a migration cleanly. pgferry cancels its workers, saves the checkpoint, and exits. With `resume = true`, the next run picks up from the completed chunks instead of redoing them.
+Press `Ctrl+C` (or send `SIGTERM`) to stop a migration cleanly. pgferry cancels its workers, saves the checkpoint, and exits. With `resume = true`, a run stopped during the data load picks up from the completed chunks instead of redoing them. [What resume covers](/operations/when-resume-is-worth-it/#what-resume-covers) lists what it cannot continue.
 
 Press `Ctrl+C` a second time to abort immediately. That skips the checkpoint save, so progress since the last flush is lost and the resumed run repeats it.
 

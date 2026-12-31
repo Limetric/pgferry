@@ -12,6 +12,8 @@ Go with `chunked-resume` when big tables or the risk of interruption make starti
 - `chunk_size = 100000` or tuned to your data shape
 - `validation = "row_count"`
 
+An interrupted data load continues when you run the same config again. A failure after the load does not; see [what resume covers](/operations/when-resume-is-worth-it/#what-resume-covers).
+
 ## Best fit
 
 - very large tables

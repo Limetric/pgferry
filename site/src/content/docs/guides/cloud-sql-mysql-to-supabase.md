@@ -124,7 +124,7 @@ Cloud SQL MySQL is standard MySQL — decide these deliberately (full detail in 
 3. Create the Supabase project, copy the session-pooler string, and `alter role postgres set statement_timeout = '0';`.
 4. Generate a config with `pgferry wizard` or start from the snippet above; export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning (skipped indexes, generated columns, required extensions).
-6. Run `pgferry migrate migration.toml`; rerun on interruption (`resume = true`).
+6. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
 7. Recreate views, routines, and triggers via [hooks](/reference/hooks/).
 
 ## Validation and cutover checklist

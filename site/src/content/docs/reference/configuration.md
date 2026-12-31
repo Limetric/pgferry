@@ -138,7 +138,7 @@ Why: this is the fastest full-load path when the target schema can be dropped an
 | `index_workers` | int | `workers` | Concurrent index builds during post-migration. |
 | `chunk_size` | int | `100000` | Key-range width for chunkable single-column numeric PK tables. Actual rows per chunk vary with key density. |
 | `copy_risk_analysis` | bool | `true` | Lightweight COUNT/MIN/MAX probes to flag awkward COPY chunking (huge tables, sparse keys, etc.). Feeds `plan` copy-risk output and optional migrate warnings. On long runs, emits periodic progress logs (current table and probe stage). Turn off for quieter runs when you already know the shape. |
-| `resume` | bool | `false` | Reuse `pgferry_checkpoint.json` after interruptions. |
+| `resume` | bool | `false` | Continue an interrupted data load from `pgferry_checkpoint.json`. See [what resume covers](/operations/when-resume-is-worth-it/#what-resume-covers). |
 | `validation` | string | `"none"` | `"row_count"` compares per-table counts after load. `"sampled_hash"` adds bounded content fingerprints for deterministic primary-key-addressable rows. `pgferry validate` reuses this setting without rerunning migration stages. |
 
 Table filters always match source table names, not the transformed PostgreSQL names. In `glob` mode the matching is case-insensitive, mirroring exact-mode normalization. If a filter entry matches no source table, pgferry fails early instead of silently migrating the wrong scope.
@@ -291,7 +291,7 @@ The `database` parameter is required because pgferry extracts the DB name for in
 | Combination | Result |
 | --- | --- |
 | `resume = true` + `on_schema_exists = "recreate"` | Invalid because the target schema would be dropped. |
-| `resume = true` + `on_schema_exists = "use"` | Invalid because a resumed run would re-enter a now non-empty schema. |
+| `resume = true` + `on_schema_exists = "use"` | Invalid because a resumed run only continues into a schema that pgferry itself created. |
 | `resume = true` + `schema_only = true` | Invalid because there is no data stage to resume. |
 | `resume = true` + `truncate_before_copy = true` or `"once"` | Invalid because a resumed run would truncate rows that the checkpoint may skip. |
 | `resume = true` + `unlogged_tables = true` | Invalid because checkpointed progress could outlive crash-truncated tables. |

@@ -24,6 +24,11 @@ type CheckpointState struct {
 	StartedAt     time.Time                   `json:"started_at"`
 	Compatibility *checkpointCompatibility    `json:"compatibility,omitempty"`
 	Tables        map[string]*TableCheckpoint `json:"tables"`
+	// SchemaMarker ties a full migration's checkpoint to the target schema the
+	// run created, and BeforeDataDone records that its before_data hooks ran.
+	// Both are unused by data_only.
+	SchemaMarker   string `json:"schema_marker,omitempty"`
+	BeforeDataDone bool   `json:"before_data_done,omitempty"`
 }
 
 // TableCheckpoint tracks per-table progress.
@@ -385,7 +390,10 @@ func newPersistentCheckpointManager(path string, compat *checkpointCompatibility
 	}
 
 	if loaded != nil {
-		log.Printf("resuming from checkpoint (started %s)", loaded.StartedAt.Format(time.RFC3339))
+		// A full migration writes an empty checkpoint before its first load.
+		if len(loaded.Tables) > 0 {
+			log.Printf("resuming from checkpoint (started %s)", loaded.StartedAt.Format(time.RFC3339))
+		}
 		if loaded.Compatibility != nil && loaded.Compatibility.Fingerprint != "" {
 			log.Printf("checkpoint compatibility fingerprint: %s", loaded.Compatibility.Fingerprint)
 		}
@@ -493,7 +501,8 @@ func (m *persistentCheckpointManager) BeginFullTable(tableName string) error {
 		return fmt.Errorf(
 			"table %s: a previous run was interrupted while copying this table and did not record the outcome, "+
 				"so it may hold a partial or complete copy already; resuming could duplicate every row in it. "+
-				"Delete %s and rerun the migration (or empty the target table first)",
+				"Delete %s and rerun the migration after dropping the target schema this migration created "+
+				"(data_only: after emptying the target table)",
 			tableName, m.path)
 	}
 

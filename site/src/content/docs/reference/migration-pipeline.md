@@ -137,6 +137,8 @@ When `resume = true`, pgferry stores progress in `pgferry_checkpoint.json` next 
 
 Use `pgferry checkpoint status migration.toml` when you want to inspect that file as human-readable progress instead of opening the JSON directly.
 
+In a full migration, a resumed run skips schema and table creation, skips `before_data` hooks that already completed, and runs the remaining stages. The checkpoint is deleted once the data load succeeds, so later stages are not resumable. [What resume covers](/operations/when-resume-is-worth-it/#what-resume-covers) has the details.
+
 ### What the checkpoint protects
 
 - completed table copies

@@ -31,6 +31,11 @@ type migrateDataConfig struct {
 	// ResumeCompatibility is used only when Resume=true to validate that an
 	// existing checkpoint still matches the current migration shape.
 	ResumeCompatibility checkpointCompatibility
+	// DiscardUnrecordedRows is set when continuing a full migration into tables an
+	// interrupted run created: rows it committed without recording are deleted
+	// before their chunk is copied again. Never set it for data_only, whose target
+	// tables pgferry does not own.
+	DiscardUnrecordedRows bool
 }
 
 // migrateData streams data from the source to PostgreSQL for all tables using parallel workers.
@@ -67,6 +72,16 @@ func migrateDataParallel(ctx context.Context, cfg migrateDataConfig) error {
 	workItems, err := buildParallelMigrationWorkItems(plans, mgr)
 	if err != nil {
 		return err
+	}
+	// Make the planned key ranges durable before any row is committed, so a resume
+	// after a hard crash can still tell that the source key range moved.
+	if err := mgr.Flush(); err != nil {
+		return fmt.Errorf("save checkpoint: %w", err)
+	}
+	if cfg.DiscardUnrecordedRows {
+		if err := discardPendingRows(ctx, cfg.Pool, cfg.PGSchema, workItems); err != nil {
+			return err
+		}
 	}
 	progress := newMigrationProgressLogger(cfg.LogLevel, workItems)
 	if err := runParallelMigrationWorkers(
@@ -120,6 +135,25 @@ type migrationWorkItem struct {
 	ChunkCount       int
 	ColumnSelectList string   // pre-joined SELECT list for chunked reads; empty for full-table items
 	PGCopyColumns    []string // PG column names for COPY; same order as table.Columns
+}
+
+// discardPendingRows runs discardChunkRows once per chunked table in workItems.
+func discardPendingRows(ctx context.Context, exec statementExecutor, pgSchema string, workItems []migrationWorkItem) error {
+	for start := 0; start < len(workItems); {
+		first := workItems[start]
+		var chunks []Chunk
+		end := start
+		for ; end < len(workItems) && workItems[end].Table.SourceName == first.Table.SourceName; end++ {
+			chunks = append(chunks, workItems[end].Chunk)
+		}
+		if first.ChunkKey != nil {
+			if err := discardChunkRows(ctx, exec, pgSchema, first.Table, *first.ChunkKey, chunks); err != nil {
+				return err
+			}
+		}
+		start = end
+	}
+	return nil
 }
 
 type migrationWorkerSource interface {
@@ -442,6 +476,14 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 		chunksToCopy := pendingChunks(t.SourceName, chunks, mgr)
 		if len(chunksToCopy) == 0 {
 			continue
+		}
+		if err := mgr.Flush(); err != nil {
+			return fmt.Errorf("save checkpoint: %w", err)
+		}
+		if cfg.DiscardUnrecordedRows {
+			if err := discardChunkRows(ctx, cfg.Pool, cfg.PGSchema, t, *key, chunksToCopy); err != nil {
+				return err
+			}
 		}
 		if isVerboseMigrateLogLevel(cfg.LogLevel) {
 			log.Printf("  [%s] %d chunks (key=%s, range=%d..%d)", t.SourceName, len(chunks), key.SourceColumn, min, max)

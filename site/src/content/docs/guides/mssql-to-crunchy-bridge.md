@@ -30,6 +30,7 @@ export PGFERRY_SOURCE_DSN='sqlserver://user:pass@mssql-host:1433?database=source
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
+resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "single_tx"
@@ -47,7 +48,7 @@ datetime_as_timestamptz = false
 money_as_numeric = true
 ```
 
-`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+`resume = true` lets an interrupted data load continue when you run the same config again ([what resume covers](/operations/when-resume-is-worth-it/#what-resume-covers)). It requires `unlogged_tables = false`, which also keeps loaded rows durable if the server restarts or fails over during the run.
 
 On SQL Server, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation, which the source database must allow; the [MSSQL guide](/guides/mssql/) explains when pgferry can enable it for you.
 
@@ -74,7 +75,7 @@ Crunchy Bridge resizes a filling disk automatically, once usage passes 90% (or 8
 
 ### Failover and maintenance
 
-A failover or instance resize drops open connections. Avoid scheduling one during the migration. If it interrupts a run, drop the schema that run created and start again.
+A failover or instance resize drops open connections. Avoid scheduling one during the migration. If it interrupts the data load, run the same command again to resume; if it hits a later step, drop the schema that run created and start again.
 
 ## Step-by-step migration flow
 
@@ -82,7 +83,7 @@ A failover or instance resize drops open connections. Avoid scheduling one durin
 2. Check the firewall rules, and confirm your migration host can reach SQL Server too.
 3. Generate a config with `pgferry wizard` or start from the snippet above, then export both DSNs.
 4. Run `pgferry plan migration.toml`, resolve every warning, and create required extensions as `postgres`.
-5. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
+5. Run `pgferry migrate migration.toml`. If the data load is interrupted, run the same command again to continue it. After a failure that [resume does not cover](/operations/when-resume-is-worth-it/#what-resume-covers), drop the schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
 6. Recreate views, routines, triggers, and sequence defaults via [hooks](/reference/hooks/).
 
 ## Validation and cutover notes
@@ -98,7 +99,7 @@ A failover or instance resize drops open connections. Avoid scheduling one durin
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `permission denied for database` | The role cannot create the schema | Load as `postgres`, then set up application access |
-| Writes fail in a read-only transaction | Disk critically full | Wait for the resize, or resize manually, then drop the schema the failed run created and run again |
+| Writes fail in a read-only transaction | Disk critically full | Wait for the resize, or resize manually, then run again to resume the load (if the load had finished, drop the schema that run created first) |
 | Connection times out from your host | Address not covered by a firewall rule | Add it under **Networking** |
 | `single_tx` fails at the start | Snapshot isolation is off and the login cannot enable it | Enable `ALLOW_SNAPSHOT_ISOLATION` on the source (see [MSSQL guide](/guides/mssql/)) |
 
