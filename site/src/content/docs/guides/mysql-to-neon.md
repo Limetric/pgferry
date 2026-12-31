@@ -5,7 +5,7 @@ description: MySQL to Neon migration playbook — pgferry moves MySQL to Neon se
 
 This is an operator's playbook for a **MySQL to Neon** migration. It covers the Neon-specific endpoint, scale-to-zero, and TLS details that get MySQL into [Neon](https://neon.com/)'s serverless PostgreSQL — the parts generic import tutorials quietly skip.
 
-If you searched for how to **migrate MySQL to Neon** or **move a MySQL database to Neon Postgres**, the short version is: point `pgferry` at the **unpooled (direct)** Neon endpoint, disable scale-to-zero for the load, and let the [MySQL type mapping](/reference/type-mapping/) handle enums, sets, and unsigned integers that `pgloader` mishandles.
+If you searched for how to **migrate MySQL to Neon** or **move a MySQL database to Neon Postgres**, the short version is: point `pgferry` at the **unpooled (direct)** Neon endpoint, disable scale-to-zero for the load, and let the [MySQL type mapping](/reference/type-mapping/) handle enums, sets, and unsigned integers.
 
 ## What this guide is for
 
@@ -13,11 +13,11 @@ Use this guide when you have a live MySQL database (self-hosted, RDS, Aurora MyS
 
 ## Why use pgferry instead of generic pgloader advice
 
-The usual "mysql to neon" advice is `pgloader`, which tends to struggle once a real migration is involved:
+The usual "mysql to neon" advice is `pgloader`. With `pgferry` you get:
 
-- `pgloader` has no resume. Over a Neon connection that auto-suspends or hiccups, an interrupted load restarts from zero. `pgferry` checkpoints and resumes.
-- MySQL enums, sets, unsigned integers, `tinyint(1)`, and zero dates are explicit, documented knobs in `pgferry`; `pgloader` guesses and frequently picks `text`.
-- `pgferry` streams with chunked, parallel `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight that surfaces skipped indexes, generated columns, and required extensions before PostgreSQL is touched.
+- `pgloader` has no resume; with `resume = true`, `pgferry` continues an interrupted data load.
+- MySQL enums, sets, unsigned integers, `tinyint(1)`, and zero dates are explicit, documented knobs in `pgferry`.
+- `pgferry` streams with chunked `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight that surfaces skipped indexes, generated columns, and required extensions before PostgreSQL is touched.
 - `pgferry` creates objects as the connecting role, avoiding the ownership/`SET ROLE` errors that `pg_dump`/`pg_restore` hit against Neon's non-superuser role.
 
 ## Destination prerequisites
@@ -52,7 +52,9 @@ set_mode = "text"
 sanitize_json_null_bytes = true
 ```
 
-`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)). Use `source_snapshot_mode = "single_tx"` for one consistent read view on a live MySQL source.
+`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)).
+
+Use `source_snapshot_mode = "single_tx"` for one consistent read view on a live MySQL source. It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Neon DSN, TLS, pooling, and firewall notes
 
@@ -63,9 +65,9 @@ Neon endpoints differ only by a `-pooler` suffix on the endpoint ID:
 | Direct (unpooled) | `ep-<id>.<region>.aws.neon.tech` | **Migrations, DDL, bulk load** |
 | Pooled | `ep-<id>-pooler.<region>.aws.neon.tech` | App runtime / many short connections |
 
-- **Use the direct (unpooled) endpoint for the migration.** The pooled endpoint is PgBouncer in transaction mode and breaks session-scoped DDL, temp tables, and the session features pgferry relies on. Neon's own import guidance says to avoid the pooled string for bulk load. The direct endpoint's connection count scales with compute size, which is far more than pgferry needs.
+- **Use the direct (unpooled) endpoint for the migration.** The pooled endpoint is PgBouncer in transaction mode and does not keep session state between transactions. Neon's own import guidance says to avoid the pooled string for bulk load. The direct endpoint's connection count scales with compute size, which is far more than pgferry needs.
 - **TLS is mandatory.** Neon rejects non-TLS connections. Use `?sslmode=require` at minimum; `sslmode=verify-full` is better and works against the system trust store (Neon uses a public CA). Neon's console strings also add `channel_binding=require`, which the Go/`pgx` driver pgferry uses supports.
-- **IP Allow** (allowlisting) is a paid-plan feature and defaults to open. If you have it enabled, add your migration host's egress IP/CIDR before starting.
+- **IP Allow** is available only on the Scale plan and is open by default. If you have it enabled, add your migration host's egress IP/CIDR before starting.
 
 Example direct-endpoint target DSN:
 
@@ -76,7 +78,7 @@ export PGFERRY_SOURCE_DSN='user:pass@tcp(mysql-host:3306)/source_db'
 
 ### Scale-to-zero — the Neon-specific gotcha
 
-Neon computes auto-suspend after a period of inactivity (5 minutes by default; fixed on the Free plan). An active query keeps the compute busy, but to remove any risk of a suspend during quiet gaps in a long load, **disable scale-to-zero (or raise the timeout) for the migration window**, then re-enable it. Set this per branch in **Branches → compute → Edit**. For large datasets, also bump the compute size — more RAM means more `max_connections` and more local disk for index builds.
+Neon computes suspend after 5 minutes of inactivity by default. **On a paid plan, disable scale-to-zero for the migration window** (select the branch, then **Postgres database → Computes → Edit**) and re-enable it afterwards. The Free plan cannot disable it. For large datasets, also bump the compute size — more RAM means more `max_connections` and more local disk for index builds.
 
 Neon's `idle_in_transaction_session_timeout` defaults to 5 minutes; keep transactions moving so an idle gap does not terminate one mid-migration.
 
@@ -90,14 +92,14 @@ Decide these on the MySQL side; they are not Neon-specific:
 - `zero_date_mode` — `0000-00-00` → `NULL` or error.
 - Generated columns copy as values, not expressions.
 - `FULLTEXT`, prefix, and expression indexes are reported and skipped.
-- For `_ci` collations, `ci_as_citext = true` needs the `citext` extension — Neon supports it via `CREATE EXTENSION` (or let `pgferry` surface it in `plan`).
+- For `_ci` collations, `ci_as_citext = true` needs the `citext` extension — pgferry creates it automatically when a column needs it, and Neon supports it.
 
 See the [MySQL guide](/guides/mysql/) and [type mapping](/reference/type-mapping/) for the complete picture.
 
 ## Step-by-step MySQL to Neon migration flow
 
 1. Create the Neon project/branch and copy the **direct** connection string (no `-pooler`).
-2. Disable scale-to-zero for the target branch and, for large data, raise the compute size.
+2. Disable scale-to-zero for the target branch if your plan allows it and, for large data, raise the compute size.
 3. Generate a config with `pgferry wizard` or start from the snippet above.
 4. Export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning.
@@ -106,6 +108,7 @@ See the [MySQL guide](/guides/mysql/) and [type mapping](/reference/type-mapping
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Confirm required extensions exist (`CREATE EXTENSION` for anything `plan` flagged).
 - Re-enable scale-to-zero and restore the compute size if you changed it.
@@ -116,7 +119,7 @@ See the [MySQL guide](/guides/mysql/) and [type mapping](/reference/type-mapping
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Session/DDL errors, temp-table failures | Connected via the `-pooler` endpoint | Use the direct (unpooled) endpoint |
+| Session or prepared-statement errors | Connected via the `-pooler` endpoint | Use the direct (unpooled) endpoint |
 | Connection refused / SSL required | Missing TLS | Append `?sslmode=require` |
 | Compute suspended mid-load | Scale-to-zero fired during a quiet gap | Disable scale-to-zero for the migration window |
 | `extension "..." is not available` | Extension not in Neon's supported set | Map the type differently or recreate manually |

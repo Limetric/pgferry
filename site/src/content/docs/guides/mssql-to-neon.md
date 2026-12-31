@@ -5,7 +5,7 @@ description: MSSQL to Neon playbook — pgferry moves SQL Server to Neon serverl
 
 This is an operator's playbook for an **MSSQL to Neon** migration. It covers the Neon-specific endpoint, scale-to-zero, and TLS details plus the SQL Server type caveats that get Microsoft SQL Server onto [Neon](https://neon.com/)'s serverless PostgreSQL — the parts generic tutorials skip.
 
-If you searched for how to **migrate SQL Server to Neon** or move **MSSQL to Neon Postgres**, the short version is: point `pgferry` at Neon's **unpooled (direct)** endpoint, disable scale-to-zero for the load, and let pgferry's `sys.*` catalog introspection handle the SQL Server types that generic tools botch.
+If you searched for how to **migrate SQL Server to Neon** or move **MSSQL to Neon Postgres**, the short version is: point `pgferry` at Neon's **unpooled (direct)** endpoint, disable scale-to-zero for the load, and let pgferry's `sys.*` catalog introspection handle the SQL Server types.
 
 ## What this guide is for
 
@@ -13,10 +13,10 @@ Use this guide when you have a Microsoft SQL Server database (on-prem, Azure SQL
 
 ## Why use pgferry instead of generic pgloader advice
 
-For SQL Server, generic advice is thin: `pgloader`'s MSSQL path is largely unmaintained and most tutorials assume MySQL. `pgferry` is built for this pair:
+Most `pgloader` tutorials assume MySQL, so generic advice for SQL Server sources is thin. `pgferry` is built for this pair:
 
 - It introspects SQL Server through `sys.*` catalog views and applies SQL Server-specific conversions (UUID byte reordering, `datetime2`/`time` scale clamping, `money` → `numeric`).
-- It streams with chunked, parallel `COPY` and **resumes** from a checkpoint — important over a Neon connection that can auto-suspend.
+- It streams with chunked `COPY` and **resumes** an interrupted data load from a checkpoint — important over a Neon connection that can auto-suspend.
 - `pgferry plan` reports computed columns, skipped non-B-tree/filtered indexes, temporal tables, and `NEXT VALUE FOR` defaults before PostgreSQL is touched.
 - It creates objects as the connecting role, avoiding the ownership/`SET ROLE` errors a `pg_dump`-style restore hits against Neon's non-superuser role.
 
@@ -50,7 +50,9 @@ datetime_as_timestamptz = false
 money_as_numeric = true
 ```
 
-`resume = true` requires `unlogged_tables = false`. On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/) for the `ALLOW_SNAPSHOT_ISOLATION` details.
+`resume = true` requires `unlogged_tables = false`.
+
+On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/) for the `ALLOW_SNAPSHOT_ISOLATION` details. It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Neon DSN, TLS, pooling, and firewall notes
 
@@ -61,9 +63,9 @@ Neon endpoints differ only by a `-pooler` suffix:
 | Direct (unpooled) | `ep-<id>.<region>.aws.neon.tech` | **Migrations, DDL, bulk load** |
 | Pooled | `ep-<id>-pooler.<region>.aws.neon.tech` | App runtime |
 
-- **Use the direct (unpooled) endpoint.** The pooled endpoint is PgBouncer in transaction mode and breaks session-scoped DDL and the session features pgferry relies on.
+- **Use the direct (unpooled) endpoint.** The pooled endpoint is PgBouncer in transaction mode and does not keep session state between transactions.
 - **TLS is mandatory.** Neon rejects non-TLS connections. Use `?sslmode=require` at minimum; `verify-full` works against the system trust store. Neon's console strings also include `channel_binding=require`, supported by the `pgx` driver pgferry uses.
-- **IP Allow** is a paid-plan feature, default open. If enabled, add your migration host's egress IP/CIDR first.
+- **IP Allow** is available only on the Scale plan and is open by default. If enabled, add your migration host's egress IP/CIDR first.
 
 Example direct-endpoint target DSN:
 
@@ -74,7 +76,7 @@ export PGFERRY_SOURCE_DSN='sqlserver://user:pass@mssql-host:1433?database=source
 
 ### Scale-to-zero — the Neon-specific gotcha
 
-Neon computes auto-suspend after inactivity (5 minutes by default; fixed on Free). **Disable scale-to-zero (or raise the timeout) for the migration window** in **Branches → compute → Edit**, then re-enable it after. For large datasets, raise the compute size for more `max_connections` and index-build headroom. Keep transactions moving so the 5-minute `idle_in_transaction_session_timeout` does not terminate one mid-load.
+Neon computes suspend after 5 minutes of inactivity by default. **On a paid plan, disable scale-to-zero for the migration window** (select the branch, then **Postgres database → Computes → Edit**) and re-enable it afterwards. The Free plan cannot disable it. For large datasets, raise the compute size for more `max_connections` and index-build headroom. Keep transactions moving so the 5-minute `idle_in_transaction_session_timeout` does not terminate one mid-load.
 
 ## Source-specific caveats (SQL Server)
 
@@ -92,7 +94,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 ## Step-by-step MSSQL to Neon migration flow
 
 1. Create the Neon project/branch and copy the **direct** connection string (no `-pooler`).
-2. Disable scale-to-zero and, for large data, raise the compute size.
+2. Disable scale-to-zero if your plan allows it and, for large data, raise the compute size.
 3. Generate a config with `pgferry wizard` or start from the snippet above.
 4. Export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning.
@@ -101,6 +103,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Verify computed columns and sequence-backed columns on the target.
 - Confirm required extensions exist.
@@ -111,7 +114,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Session/DDL errors, temp-table failures | Connected via the `-pooler` endpoint | Use the direct (unpooled) endpoint |
+| Session or prepared-statement errors | Connected via the `-pooler` endpoint | Use the direct (unpooled) endpoint |
 | Connection refused / SSL required | Missing TLS | Append `?sslmode=require` |
 | Compute suspended mid-load | Scale-to-zero fired during a quiet gap | Disable scale-to-zero for the load |
 | `single_tx` fails on a read-only login | Snapshot isolation not enabled | Enable `ALLOW_SNAPSHOT_ISOLATION` or grant `ALTER` (see [MSSQL guide](/guides/mssql/)) |

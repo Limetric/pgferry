@@ -1,9 +1,9 @@
 ---
 title: MSSQL to Railway Postgres
-description: MSSQL to Railway Postgres playbook — pgferry moves SQL Server to a Railway PostgreSQL service via the public TCP proxy, self-signed TLS, and sys.* conversions.
+description: MSSQL to Railway Postgres playbook — pgferry moves SQL Server to a Railway PostgreSQL service via the public TCP proxy, TLS, and sys.* conversions.
 ---
 
-This is an operator's playbook for an **MSSQL to Railway Postgres** migration. It covers the Railway-specific connection details — the public TCP proxy, self-signed TLS, and private networking — plus the SQL Server type caveats that get Microsoft SQL Server into a [Railway](https://railway.com/) PostgreSQL service without surprises.
+This is an operator's playbook for an **MSSQL to Railway Postgres** migration. It covers the Railway-specific connection details — the public TCP proxy, TLS, and private networking — plus the SQL Server type caveats that get Microsoft SQL Server into a [Railway](https://railway.com/) PostgreSQL service without surprises.
 
 If you searched for how to **migrate SQL Server to Railway Postgres** or move **MSSQL to Railway**, the short version is: use Railway's **public proxy URL** (`DATABASE_PUBLIC_URL`) with `sslmode=require` from an external host, run the migration **inside Railway** to avoid egress charges when you can, and let pgferry's `sys.*` catalog introspection handle the SQL Server types generic tools botch.
 
@@ -13,10 +13,10 @@ Use this guide when you have a Microsoft SQL Server database (on-prem, Azure SQL
 
 ## Why use pgferry instead of generic pgloader advice
 
-For SQL Server, the generic advice is especially weak: `pgloader`'s MSSQL support is thin and largely unmaintained, and most tutorials assume MySQL. `pgferry` is built for this pair:
+Most `pgloader` tutorials assume MySQL, so generic advice for SQL Server sources is thin. `pgferry` is built for this pair:
 
 - It introspects SQL Server through `sys.*` catalog views and applies SQL Server-specific conversions (UUID byte reordering, `datetime2`/`time` scale clamping, `money` → `numeric`).
-- It streams with chunked, parallel `COPY` and **resumes** from a checkpoint — important over Railway's TCP proxy.
+- It streams with chunked `COPY` and **resumes** an interrupted data load from a checkpoint — important over Railway's TCP proxy.
 - `pgferry plan` reports computed columns, skipped non-B-tree/filtered indexes, temporal tables, and `NEXT VALUE FOR` defaults before PostgreSQL is touched. See [how to read plan output](/operations/how-to-read-plan-output/).
 - It creates objects as the connecting role, sidestepping ownership/`SET ROLE` errors that `pg_dump`-style restores hit.
 
@@ -24,7 +24,7 @@ For SQL Server, the generic advice is especially weak: `pgloader`'s MSSQL suppor
 
 - A Railway project with a Postgres service. Default database is `railway`, default user is `postgres`.
 - The connection variables from the service's **Variables** tab. Railway's Postgres image runs as a single-tenant container, so the `postgres` role has broad privileges — `CREATE SCHEMA`, `CREATE EXTENSION` (for extensions whose binaries ship in the image), etc.
-- For pgvector or other non-default extensions, deploy the matching Railway template/image variant — the base image only carries the standard contrib set.
+- The standard image ships the contrib modules plus pgvector, PostGIS, pgaudit, pg_cron, and pgmq (PostgreSQL 15+). Redeploy an older database if one is missing; TimescaleDB needs its own template.
 
 ## Recommended pgferry config
 
@@ -50,21 +50,23 @@ datetime_as_timestamptz = false
 money_as_numeric = true
 ```
 
-`resume = true` requires `unlogged_tables = false`. On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/) for the `ALLOW_SNAPSHOT_ISOLATION` details (and the [Azure SQL to Neon guide](/guides/azure-sql-to-neon/) if your source is Azure SQL).
+`resume = true` requires `unlogged_tables = false`.
+
+On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/) for the `ALLOW_SNAPSHOT_ISOLATION` details (and the [Azure SQL to Neon guide](/guides/azure-sql-to-neon/) if your source is Azure SQL). It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Railway DSN, TLS, proxy, and networking notes
 
-Railway exposes two connection URLs on the Postgres service:
+Railway databases are private by default. For an external host, add **Public Access** under the Postgres service's **Settings → Networking**, which creates the TCP proxy and `DATABASE_PUBLIC_URL`. The two URLs are:
 
 | Variable | Host shape | Use from |
 | --- | --- | --- |
-| `DATABASE_URL` (private) | `postgres.railway.internal:5432` | Another service **inside** the same Railway project |
+| `DATABASE_URL` (private) | `postgres.railway.internal:5432` | Another service in the same Railway project and environment |
 | `DATABASE_PUBLIC_URL` (public) | `<name>.proxy.rlwy.net:<random-port>` | An **external** migration host |
 
 - **From your laptop or any external host, use `DATABASE_PUBLIC_URL`.** The `.railway.internal` host is not routable outside Railway. The public proxy port is **randomly assigned** — never hardcode `5432` for the external endpoint; read it from the variable.
-- **TLS:** Railway's Postgres image uses a **self-signed** certificate. Use `?sslmode=require` (encrypts without certificate-chain verification). `sslmode=verify-full` fails because Railway does not publish a CA for the auto-generated cert.
-- **Egress:** traffic through the public proxy leaves Railway's network and **counts toward egress/network billing**. A multi-GB migration over the proxy can add up.
-- **Private networking:** if you run pgferry as a service **inside the same Railway project**, use `DATABASE_URL` (the internal host) — no egress charges, lower latency. The private network is IPv6-based; the `pgx` driver pgferry uses handles this as long as the host resolves.
+- **TLS:** Railway's Postgres image signs its certificate with a per-database CA. `?sslmode=require` encrypts without verifying it. `?sslmode=verify-full&sslrootcert=/path/to/root.crt` also works once you copy the database's `root.crt` from the service (`railway ssh`, then `cat /var/lib/postgresql/data/certs/root.crt`).
+- **Egress:** Railway bills outbound traffic only, so loading data in through the public proxy costs little. What the database sends back, such as `validate` query results, is billed as egress.
+- **Private networking:** if you run pgferry as a service **inside the same Railway project**, use `DATABASE_URL` (the internal host) — no egress charges, lower latency. The private network is dual-stack (IPv6-only in environments created before October 16, 2025); the `pgx` driver pgferry uses handles either.
 
 Example external (public proxy) target DSN, with an MSSQL source DSN:
 
@@ -97,7 +99,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 
 ## Step-by-step MSSQL to Railway Postgres migration flow
 
-1. Add Postgres to your Railway project and copy `DATABASE_PUBLIC_URL` (or use the internal URL if running inside Railway).
+1. Add Postgres to your Railway project, enable **Public Access**, and copy `DATABASE_PUBLIC_URL` (or use the internal URL if running inside Railway).
 2. Confirm the volume is large enough for the dataset plus index/WAL overhead.
 3. Generate a config with `pgferry wizard` or start from the snippet above; export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 4. Run `pgferry plan migration.toml` and resolve every warning (computed columns, skipped indexes, sequence defaults, temporal tables).
@@ -106,8 +108,9 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
-- Confirm required extensions exist (and that you used the right image variant for pgvector etc.).
+- Confirm required extensions exist.
 - Verify computed columns and sequence-backed columns on the target.
 - Verify the volume has headroom after the load.
 - Walk the [cutover checklist](/operations/cutover-checklist/) and [first production migration checklist](/operations/first-production-migration-checklist/).
@@ -117,7 +120,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `could not translate host name "postgres.railway.internal"` | Used the private host from outside Railway | Use `DATABASE_PUBLIC_URL` |
-| TLS / certificate verification error | `verify-full` against a self-signed cert | Use `sslmode=require` |
+| TLS / certificate verification error | `verify-full` without the database's `root.crt` | Set `sslrootcert`, or use `sslmode=require` |
 | Connection refused on `:5432` externally | Hardcoded port instead of proxy port | Use the random proxy port from `DATABASE_PUBLIC_URL` |
 | `single_tx` fails on a read-only login | Snapshot isolation not enabled on the source | Enable `ALLOW_SNAPSHOT_ISOLATION` (see [MSSQL guide](/guides/mssql/)) |
 | `No space left on device` mid-load | Volume too small for data + indexes | Pre-size/upgrade the volume |

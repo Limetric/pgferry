@@ -13,16 +13,16 @@ Use this guide when you have a Microsoft SQL Server database (on-prem, Azure SQL
 
 ## Why use pgferry instead of generic pgloader advice
 
-For SQL Server, the generic advice is especially weak: `pgloader`'s MSSQL support is thin and largely unmaintained, and most tutorials assume MySQL. `pgferry` is built for this pair:
+Most `pgloader` tutorials assume MySQL, so generic advice for SQL Server sources is thin. `pgferry` is built for this pair:
 
 - It introspects SQL Server through `sys.*` catalog views and applies SQL Server-specific conversions (UUID byte reordering, `datetime2`/`time` scale clamping, `money` → `numeric`).
-- It streams with chunked, parallel `COPY` and **resumes** from a checkpoint.
+- It streams with chunked `COPY` and **resumes** an interrupted data load from a checkpoint.
 - `pgferry plan` reports computed columns, skipped non-B-tree/filtered indexes, temporal tables, and `NEXT VALUE FOR` defaults before PostgreSQL is touched. See [how to read plan output](/operations/how-to-read-plan-output/).
 - It creates objects as the connecting role — no ownership/`SET ROLE` errors against Render's non-superuser role.
 
 ## Destination prerequisites
 
-- A Render Postgres instance. Render auto-generates the database name and user at creation, and these are **immutable** afterward — read them from the instance's **Connect** menu.
+- A Render Postgres instance. You can set the database name and user at creation (Render generates them otherwise), and they are **immutable** afterward — read them from the instance's **Connect** menu.
 - **Do not use a Free instance for production data.** Free Postgres instances expire 30 days after creation and are capped at 1 GB with no backups. Use a paid instance type sized for your dataset.
 - Render's role is **not a superuser** but owns its database — it can `CREATE SCHEMA`, create tables/indexes/FKs/sequences, and `CREATE EXTENSION` for Render's allow-listed extensions. That covers everything pgferry needs.
 
@@ -50,7 +50,9 @@ datetime_as_timestamptz = false
 money_as_numeric = true
 ```
 
-`resume = true` requires `unlogged_tables = false`. On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/) for the `ALLOW_SNAPSHOT_ISOLATION` details (and the [Azure SQL to Supabase guide](/guides/azure-sql-to-supabase/) if your source is Azure SQL).
+`resume = true` requires `unlogged_tables = false`.
+
+On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/) for the `ALLOW_SNAPSHOT_ISOLATION` details (and the [Azure SQL to Supabase guide](/guides/azure-sql-to-supabase/) if your source is Azure SQL). It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Render DSN, TLS, and firewall notes
 
@@ -88,7 +90,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 ## Step-by-step MSSQL to Render Postgres migration flow
 
 1. Create a **paid** Render Postgres instance sized for the dataset; copy the External Database URL.
-2. Add your migration host's IP to the inbound rules if you have restricted them; choose an instance plan with enough disk for your dataset plus index/WAL overhead (increase the disk before the load if needed).
+2. Add your migration host's IP to the inbound rules if you have restricted them; set enough storage (chosen separately from the compute plan) for the dataset plus index/WAL overhead, or enable storage autoscaling.
 3. Generate a config with `pgferry wizard` or start from the snippet above; export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 4. Run `pgferry plan migration.toml` and resolve every warning (computed columns, skipped indexes, sequence defaults, temporal tables).
 5. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
@@ -96,6 +98,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Confirm required extensions are enabled (`CREATE EXTENSION` for anything `plan` flagged).
 - Verify computed columns and sequence-backed columns on the target.
@@ -110,7 +113,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 | Connection times out from your host | Inbound IP not allow-listed | Add your IP to the instance's inbound rules |
 | `no encryption` / SSL required | Missing TLS | Append `?sslmode=require` |
 | Can't resolve the `dpg-...-a` host | Used the internal URL externally | Use the External Database URL |
-| Data gone after a month | Loaded into a Free instance | Use a paid instance for production |
+| Database inaccessible after 30 days | Loaded into a Free instance | Upgrade within the 14-day grace period, or it is deleted |
 | `single_tx` fails on a read-only login | Snapshot isolation not enabled on the source | Enable `ALLOW_SNAPSHOT_ISOLATION` (see [MSSQL guide](/guides/mssql/)) |
 
 See [common failures and recovery](/operations/common-failures-and-recovery/).

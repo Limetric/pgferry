@@ -5,7 +5,7 @@ description: Azure SQL to Supabase migration playbook — pgferry moves Azure SQ
 
 This is an operator's playbook for an **Azure SQL to Supabase** migration. It covers the Azure SQL Database side — server-level firewall rules, mandatory encryption, and the snapshot-isolation setting `single_tx` relies on — together with the Supabase connection and timeout setup that land [Azure SQL Database](https://learn.microsoft.com/en-us/azure/azure-sql/database/) on [Supabase](https://supabase.com/) PostgreSQL without the dead ends.
 
-If you searched for how to **migrate Azure SQL to Supabase** or move **Azure SQL Database to Supabase Postgres**, the short version is: open the Azure server firewall to your migration host, connect with `encrypt=true`, enable `ALLOW_SNAPSHOT_ISOLATION` for a consistent read, point `pgferry` at Supabase's session pooler, and raise the `postgres` role statement timeout for the load.
+If you searched for how to **migrate Azure SQL to Supabase** or move **Azure SQL Database to Supabase Postgres**, the short version is: open the Azure server firewall to your migration host, connect with `encrypt=true`, use `single_tx` for a consistent read, point `pgferry` at Supabase's session pooler, and raise the `postgres` role statement timeout for the load.
 
 ## What this guide is for
 
@@ -13,16 +13,16 @@ Use this guide when your source is **Azure SQL Database** (the managed PaaS offe
 
 ## Why use pgferry instead of generic pgloader advice
 
-For SQL Server sources, the generic advice is especially weak: `pgloader`'s MSSQL path is thin and largely unmaintained, and most tutorials assume MySQL. `pgferry` is built for this pair:
+Most `pgloader` tutorials assume MySQL, so generic advice for SQL Server sources is thin. `pgferry` is built for this pair:
 
 - It introspects Azure SQL through `sys.*` catalog views and applies SQL Server-specific conversions (UUID byte reordering, `datetime2`/`time` scale clamping, `money` → `numeric`).
-- It streams with chunked, parallel `COPY` and **resumes** from a checkpoint — important over a hosted Supabase connection.
+- It streams with chunked `COPY` and **resumes** an interrupted data load from a checkpoint — important over a hosted Supabase connection.
 - `pgferry plan` reports computed columns, skipped non-B-tree/filtered indexes, temporal tables, and `NEXT VALUE FOR` defaults *before* PostgreSQL is touched. See [how to read plan output](/operations/how-to-read-plan-output/).
 - It creates objects as the connecting role, sidestepping the ownership/`SET ROLE` errors a `pg_dump`-style restore hits against Supabase's non-superuser role.
 
 ## Destination prerequisites
 
-- A Supabase project (note its **project ref**) and the database password from **Project Settings → Database**.
+- A Supabase project (note its **project ref**) and the database password (reset it under **Database → Settings** if you never saved it).
 - Decide the target schema. Azure SQL commonly uses `dbo`; pgferry can create and own any PostgreSQL schema name.
 - The Supabase `postgres` role is **not a superuser** but can create schemas, tables, indexes, FKs, sequences, and allow-listed extensions — everything pgferry needs.
 
@@ -50,7 +50,9 @@ datetime_as_timestamptz = false
 money_as_numeric = true
 ```
 
-`resume = true` requires `unlogged_tables = false`. `source_snapshot_mode = "single_tx"` uses SQL Server `SNAPSHOT` isolation — see the Azure snapshot note below.
+`resume = true` requires `unlogged_tables = false`.
+
+`source_snapshot_mode = "single_tx"` uses SQL Server `SNAPSHOT` isolation — see the snapshot isolation note below. It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Azure SQL source connection, TLS, and firewall notes
 
@@ -61,39 +63,39 @@ export PGFERRY_SOURCE_DSN='sqlserver://<user>:<password>@<server>.database.windo
 ```
 
 - **Encryption is mandatory.** Azure SQL refuses unencrypted connections — keep `encrypt=true`. Azure presents a certificate that chains to a public CA, so you do **not** need `TrustServerCertificate=true`; leaving it off gives you real verification.
-- **Server-level firewall.** Azure SQL blocks all client IPs by default. In the portal under **Networking → Firewall rules** (or via `sp_set_firewall_rule`), add a server-level rule for your migration host's **public** IP before starting. The "Allow Azure services and resources to access this server" toggle (the `0.0.0.0` rule) only helps if you run pgferry from inside Azure.
+- **Server-level firewall.** Azure SQL blocks all client IPs by default. In the portal under **Networking → Firewall rules** , add a server-level rule for your migration host's **public** IP before starting. Once you can connect to `master`, further rules can be added with `sp_set_firewall_rule`. The "Allow Azure services and resources to access this server" toggle (the `0.0.0.0` rule) only helps if you run pgferry from inside Azure.
 - **Login form.** The `sqlserver://` URL takes the bare login as the username. Some SQL Server tools want the `<login>@<server>` form instead — that is a tool quirk, not something the `go-mssqldb` URL needs.
 - **Read scale-out.** If your tier offers a read-only replica (`ApplicationIntent=ReadOnly`), point the migration there to keep load off the primary.
 
-### Snapshot isolation — the Azure-specific gotcha
+### Snapshot isolation
 
-`single_tx` reads everything in one `SNAPSHOT`-isolation transaction. On Azure SQL Database, `READ_COMMITTED_SNAPSHOT` is on by default, but **`ALLOW_SNAPSHOT_ISOLATION` is not** — and `SNAPSHOT` isolation requires it. Enable it once ahead of the migration with a login that can `ALTER DATABASE`:
+`single_tx` reads everything in one `SNAPSHOT`-isolation transaction. Azure SQL Database enables both `READ_COMMITTED_SNAPSHOT` and `ALLOW_SNAPSHOT_ISOLATION` by default, so it normally works with a read-only login as-is. To check:
 
 ```sql
-ALTER DATABASE [<db>] SET ALLOW_SNAPSHOT_ISOLATION ON;
+SELECT name, snapshot_isolation_state_desc FROM sys.databases WHERE name = DB_NAME();
 ```
 
-pgferry will try to enable it automatically if the login has permission, but Azure SQL logins are often least-privilege, so set it yourself. Once on, a read-only login can run the snapshot. (See the [MSSQL guide](/guides/mssql/) for the full behavior.)
+If someone has turned it off, run `ALTER DATABASE [<db>] SET ALLOW_SNAPSHOT_ISOLATION ON;` with a login that can alter the database. (See the [MSSQL guide](/guides/mssql/) for the full behavior.)
 
 ## Supabase DSN, TLS, pooling, and firewall notes
 
-Supabase exposes three connection types. Database name is always `postgres`.
+These are the three connection types that matter here; paid plans also have a transaction-mode dedicated pooler, which is no use for a migration either. Database name is always `postgres`.
 
 | Type | Host | Port | Username |
 | --- | --- | --- | --- |
 | Direct | `db.<ref>.supabase.co` | `5432` | `postgres` |
-| Session pooler (Supavisor) | `aws-0-<region>.pooler.supabase.com` | `5432` | `postgres.<ref>` |
-| Transaction pooler (Supavisor) | `aws-0-<region>.pooler.supabase.com` | `6543` | `postgres.<ref>` |
+| Session pooler (Supavisor) | `aws-<n>-<region>.pooler.supabase.com` | `5432` | `postgres.<ref>` |
+| Transaction pooler (Supavisor) | `aws-<n>-<region>.pooler.supabase.com` | `6543` | `postgres.<ref>` |
 
 - **Use the session pooler (5432) or the direct connection.** Both keep prepared statements and session state that pgferry's `COPY` and DDL pipeline need.
 - **Never use the transaction pooler (6543) for a migration** — transaction mode disables prepared statements and drops session settings.
 - **IPv4-only host?** The direct connection is IPv6-only without the paid IPv4 add-on; the **session pooler is IPv4-native**, so prefer it. Copy the exact host from the dashboard **Connect** dialog.
-- **TLS:** use `?sslmode=require`, or `sslmode=verify-full&sslrootcert=...` with the CA cert from **Project Settings → Database → SSL Configuration**.
+- **TLS:** use `?sslmode=require`, or `sslmode=verify-full&sslrootcert=...` with the CA cert from **Database → Settings → SSL Configuration**.
 
 Example session-pooler target DSN:
 
 ```bash
-export PGFERRY_TARGET_DSN='postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
+export PGFERRY_TARGET_DSN='postgresql://postgres.<ref>:<password>@aws-<n>-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
 ```
 
 ### Statement timeout — the most common Supabase migration failure
@@ -122,7 +124,7 @@ These come from the SQL Server side (full detail in the [MSSQL guide](/guides/ms
 ## Step-by-step Azure SQL to Supabase migration flow
 
 1. Add your migration host's IP to the Azure server firewall and confirm `encrypt=true` connects.
-2. `ALTER DATABASE [<db>] SET ALLOW_SNAPSHOT_ISOLATION ON;` so `single_tx` works.
+2. Confirm snapshot isolation is still on (the Azure SQL default) so `single_tx` works.
 3. Create the Supabase project and copy the session-pooler connection string; `alter role postgres set statement_timeout = '0';`.
 4. Generate a config with `pgferry wizard` or start from the snippet above; export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning (computed columns, skipped indexes, sequence defaults, temporal tables).
@@ -131,6 +133,7 @@ These come from the SQL Server side (full detail in the [MSSQL guide](/guides/ms
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Verify computed columns and sequence-backed columns behave correctly on the target.
 - Confirm required extensions are enabled in **Database → Extensions**.

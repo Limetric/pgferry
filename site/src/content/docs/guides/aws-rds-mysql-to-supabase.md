@@ -13,16 +13,16 @@ Use this guide when your source is **Amazon RDS for MySQL** or **Aurora MySQL** 
 
 ## Why use pgferry instead of generic pgloader advice
 
-Most "rds mysql to postgres" walkthroughs reach for `pgloader`, which stalls or loses fidelity on real schemas:
+Many "rds mysql to postgres" walkthroughs reach for `pgloader`. With `pgferry` you get:
 
-- `pgloader` loads in long transactions with no resume — a dropped connection over the public internet means starting over. `pgferry` checkpoints and resumes.
+- `pgloader` has no resume; with `resume = true`, `pgferry` continues an interrupted data load.
 - MySQL enums, sets, unsigned integers, `tinyint(1)` booleans, and zero dates need deliberate decisions; `pgferry` exposes each as an explicit, documented knob.
-- `pgferry` streams with chunked, parallel `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight surfacing skipped indexes, generated columns, and required extensions first.
+- `pgferry` streams with chunked `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight surfacing skipped indexes, generated columns, and required extensions first.
 - `pgferry` creates objects as the connecting role, avoiding the ownership/`SET ROLE` errors `pg_dump`/`pg_restore` hit against Supabase's non-superuser role.
 
 ## Destination prerequisites
 
-- A Supabase project (note its **project ref**) and the database password from **Project Settings → Database**.
+- A Supabase project (note its **project ref**) and the database password (reset it under **Database → Settings** if you never saved it).
 - Decide the target schema. Supabase uses `public` by default; pgferry can create and own a dedicated schema instead.
 - The Supabase `postgres` role is **not a superuser** but can create schemas, tables, indexes, FKs, sequences, and allow-listed extensions — everything pgferry needs.
 
@@ -52,40 +52,42 @@ set_mode = "text"
 sanitize_json_null_bytes = true
 ```
 
-`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)). `source_snapshot_mode = "single_tx"` gives one consistent read view while the RDS source stays live.
+`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)).
+
+`source_snapshot_mode = "single_tx"` gives one consistent read view while the RDS source stays live. It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## AWS RDS source access, TLS, and replica notes
 
-RDS MySQL is reached on `<id>.<region>.rds.amazonaws.com:3306`. pgferry uses the `go-sql-driver/mysql` driver, so the source DSN is:
+RDS MySQL is reached on `<id>.<account-id>.<region>.rds.amazonaws.com:3306` (copy the endpoint from **Connectivity & security**). pgferry uses the `go-sql-driver/mysql` driver, so the source DSN is:
 
 ```bash
-export PGFERRY_SOURCE_DSN='<user>:<password>@tcp(<id>.<region>.rds.amazonaws.com:3306)/<db>?tls=skip-verify'
+export PGFERRY_SOURCE_DSN='<user>:<password>@tcp(<id>.<account-id>.<region>.rds.amazonaws.com:3306)/<db>?tls=skip-verify'
 ```
 
 - **Network access.** To reach RDS from an external migration host, the instance must be **publicly accessible** *and* the attached **security group** must allow inbound TCP `3306` from your migration host's IP/CIDR. The cleanest path is to run pgferry on an EC2 instance in the same VPC and allow that instance's security group — no public exposure, lower latency.
-- **TLS.** RDS allows both encrypted and unencrypted connections by default. The server certificate is signed by the **Amazon RDS CA** (e.g. `rds-ca-rsa2048-g1`), which is not in the OS trust store. With a plain DSN, `tls=skip-verify` encrypts the connection in transit (full chain verification would require registering the downloaded RDS CA bundle, which a bare DSN can't do). To force encryption server-side, set `require_secure_transport=ON` in the DB parameter group.
+- **TLS.** RDS for MySQL 9.7 and Aurora MySQL 8.4 require TLS by default; earlier versions also accept unencrypted connections. The server certificate is signed by the **Amazon RDS CA** (e.g. `rds-ca-rsa2048-g1`), which is not in the OS trust store. With a plain DSN, `tls=skip-verify` encrypts the connection in transit (full chain verification would require registering the downloaded RDS CA bundle, which a bare DSN can't do). To force encryption on an earlier version, set `require_secure_transport=ON` in the DB parameter group (Aurora: the DB cluster parameter group).
 - **Read from a replica.** For a large or busy database, create an **RDS read replica** and point the source DSN at the replica's endpoint so the migration's reads don't load the primary. Quiesce writes or accept the replica's snapshot point for consistency.
-- **Aurora MySQL.** Use the cluster **reader endpoint** for the same effect.
+- **Aurora MySQL.** Use the cluster **reader endpoint** for the same effect; it only offloads the writer if the cluster has at least one Aurora Replica.
 
 ## Supabase DSN, TLS, pooling, and firewall notes
 
-Supabase exposes three connection types. Database name is always `postgres`.
+These are the three connection types that matter here; paid plans also have a transaction-mode dedicated pooler, which is no use for a migration either. Database name is always `postgres`.
 
 | Type | Host | Port | Username |
 | --- | --- | --- | --- |
 | Direct | `db.<ref>.supabase.co` | `5432` | `postgres` |
-| Session pooler (Supavisor) | `aws-0-<region>.pooler.supabase.com` | `5432` | `postgres.<ref>` |
-| Transaction pooler (Supavisor) | `aws-0-<region>.pooler.supabase.com` | `6543` | `postgres.<ref>` |
+| Session pooler (Supavisor) | `aws-<n>-<region>.pooler.supabase.com` | `5432` | `postgres.<ref>` |
+| Transaction pooler (Supavisor) | `aws-<n>-<region>.pooler.supabase.com` | `6543` | `postgres.<ref>` |
 
 - **Use the session pooler (5432) or the direct connection.** Both keep prepared statements and session state that pgferry's `COPY` and DDL pipeline need.
 - **Never use the transaction pooler (6543) for a migration** — transaction mode disables prepared statements and drops session settings.
 - **IPv4-only host?** The direct connection is IPv6-only without the paid IPv4 add-on; the **session pooler is IPv4-native**, so prefer it. Copy the exact host from the dashboard **Connect** dialog.
-- **TLS:** use `?sslmode=require`, or `sslmode=verify-full&sslrootcert=...` with the CA cert from **Project Settings → Database → SSL Configuration**.
+- **TLS:** use `?sslmode=require`, or `sslmode=verify-full&sslrootcert=...` with the CA cert from **Database → Settings → SSL Configuration**.
 
 Example session-pooler target DSN:
 
 ```bash
-export PGFERRY_TARGET_DSN='postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
+export PGFERRY_TARGET_DSN='postgresql://postgres.<ref>:<password>@aws-<n>-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
 ```
 
 ### Statement timeout — the most common Supabase migration failure
@@ -108,7 +110,7 @@ RDS MySQL is standard MySQL — decide these deliberately (full detail in the [M
 - `widen_unsigned_integers` / `add_unsigned_checks` — preserve unsigned ranges.
 - `zero_date_mode` — convert `0000-00-00` to `NULL` or error.
 - Generated columns copy as values; `FULLTEXT`, prefix, and expression indexes are reported and skipped.
-- `ci_as_citext = true` needs the `citext` extension (enable it in Supabase **Database → Extensions** if pgferry reports it).
+- `ci_as_citext = true` needs the `citext` extension (pgferry creates it automatically when a column needs it).
 
 ## Step-by-step AWS RDS MySQL to Supabase migration flow
 
@@ -122,6 +124,7 @@ RDS MySQL is standard MySQL — decide these deliberately (full detail in the [M
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Confirm Supabase **Database → Extensions** has every extension your schema needs.
 - Spot-check enum/set columns and any `tinyint(1)` columns for the mapping you chose.

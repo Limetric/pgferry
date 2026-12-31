@@ -13,16 +13,16 @@ Use this guide when your source is **Google Cloud SQL for MySQL** and your desti
 
 ## Why use pgferry instead of generic pgloader advice
 
-Most "cloud sql mysql to postgres" walkthroughs reach for `pgloader`, which stalls or loses fidelity on real schemas:
+Many "cloud sql mysql to postgres" walkthroughs reach for `pgloader`. With `pgferry` you get:
 
-- `pgloader` loads in long transactions with no resume — a dropped connection means starting over. `pgferry` checkpoints and resumes.
+- `pgloader` has no resume; with `resume = true`, `pgferry` continues an interrupted data load.
 - MySQL enums, sets, unsigned integers, `tinyint(1)` booleans, and zero dates need deliberate decisions; `pgferry` exposes each as an explicit, documented knob.
-- `pgferry` streams with chunked, parallel `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight surfacing skipped indexes, generated columns, and required extensions first.
+- `pgferry` streams with chunked `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight surfacing skipped indexes, generated columns, and required extensions first.
 - `pgferry` creates objects as the connecting role, avoiding the ownership/`SET ROLE` errors `pg_dump`/`pg_restore` hit against Supabase's non-superuser role.
 
 ## Destination prerequisites
 
-- A Supabase project (note its **project ref**) and the database password from **Project Settings → Database**.
+- A Supabase project (note its **project ref**) and the database password (reset it under **Database → Settings** if you never saved it).
 - Decide the target schema. Supabase uses `public` by default; pgferry can create and own a dedicated schema instead.
 - The Supabase `postgres` role is **not a superuser** but can create schemas, tables, indexes, FKs, sequences, and allow-listed extensions — everything pgferry needs.
 
@@ -52,7 +52,9 @@ set_mode = "text"
 sanitize_json_null_bytes = true
 ```
 
-`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)). `source_snapshot_mode = "single_tx"` gives one consistent read view while the Cloud SQL source stays live.
+`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)).
+
+`source_snapshot_mode = "single_tx"` gives one consistent read view while the Cloud SQL source stays live. It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Cloud SQL source access, TLS, and replica notes
 
@@ -76,23 +78,23 @@ export PGFERRY_SOURCE_DSN='<user>:<password>@tcp(<public-ip>:3306)/<db>?tls=skip
 
 ## Supabase DSN, TLS, pooling, and firewall notes
 
-Supabase exposes three connection types. Database name is always `postgres`.
+These are the three connection types that matter here; paid plans also have a transaction-mode dedicated pooler, which is no use for a migration either. Database name is always `postgres`.
 
 | Type | Host | Port | Username |
 | --- | --- | --- | --- |
 | Direct | `db.<ref>.supabase.co` | `5432` | `postgres` |
-| Session pooler (Supavisor) | `aws-0-<region>.pooler.supabase.com` | `5432` | `postgres.<ref>` |
-| Transaction pooler (Supavisor) | `aws-0-<region>.pooler.supabase.com` | `6543` | `postgres.<ref>` |
+| Session pooler (Supavisor) | `aws-<n>-<region>.pooler.supabase.com` | `5432` | `postgres.<ref>` |
+| Transaction pooler (Supavisor) | `aws-<n>-<region>.pooler.supabase.com` | `6543` | `postgres.<ref>` |
 
 - **Use the session pooler (5432) or the direct connection.** Both keep prepared statements and session state that pgferry's `COPY` and DDL pipeline need.
 - **Never use the transaction pooler (6543) for a migration** — transaction mode disables prepared statements and drops session settings.
 - **IPv4-only host?** The direct connection is IPv6-only without the paid IPv4 add-on; the **session pooler is IPv4-native**, so prefer it. Copy the exact host from the dashboard **Connect** dialog.
-- **TLS:** use `?sslmode=require`, or `sslmode=verify-full&sslrootcert=...` with the CA cert from **Project Settings → Database → SSL Configuration**.
+- **TLS:** use `?sslmode=require`, or `sslmode=verify-full&sslrootcert=...` with the CA cert from **Database → Settings → SSL Configuration**.
 
 Example session-pooler target DSN:
 
 ```bash
-export PGFERRY_TARGET_DSN='postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
+export PGFERRY_TARGET_DSN='postgresql://postgres.<ref>:<password>@aws-<n>-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
 ```
 
 ### Statement timeout — the most common Supabase migration failure
@@ -115,7 +117,7 @@ Cloud SQL MySQL is standard MySQL — decide these deliberately (full detail in 
 - `widen_unsigned_integers` / `add_unsigned_checks` — preserve unsigned ranges.
 - `zero_date_mode` — convert `0000-00-00` to `NULL` or error.
 - Generated columns copy as values; `FULLTEXT`, prefix, and expression indexes are reported and skipped.
-- `ci_as_citext = true` needs the `citext` extension (enable it in Supabase **Database → Extensions** if pgferry reports it).
+- `ci_as_citext = true` needs the `citext` extension (pgferry creates it automatically when a column needs it).
 
 ## Step-by-step Cloud SQL for MySQL to Supabase migration flow
 
@@ -129,6 +131,7 @@ Cloud SQL MySQL is standard MySQL — decide these deliberately (full detail in 
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Confirm Supabase **Database → Extensions** has every extension your schema needs.
 - Spot-check enum/set columns and any `tinyint(1)` columns for the mapping you chose.

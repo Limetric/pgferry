@@ -5,7 +5,7 @@ description: MSSQL to Supabase playbook — pgferry moves SQL Server to Supabase
 
 This is an operator's playbook for an **MSSQL to Supabase** migration. It covers the Supabase-specific connection and timeout setup plus the SQL Server type caveats that get Microsoft SQL Server into [Supabase](https://supabase.com/)'s hosted PostgreSQL without the usual dead ends.
 
-If you searched for how to **migrate SQL Server to Supabase** or move **MSSQL to Supabase Postgres**, the short version is: point `pgferry` at a session-mode (not transaction-mode) Supabase connection, raise the `postgres` role statement timeout for the load, and let pgferry's `sys.*` catalog introspection handle the SQL Server types that no `pgloader` recipe covers well.
+If you searched for how to **migrate SQL Server to Supabase** or move **MSSQL to Supabase Postgres**, the short version is: point `pgferry` at a session-mode (not transaction-mode) Supabase connection, raise the `postgres` role statement timeout for the load, and let pgferry's `sys.*` catalog introspection handle the SQL Server types.
 
 ## What this guide is for
 
@@ -13,16 +13,16 @@ Use this guide when you have a Microsoft SQL Server database (on-prem, Azure SQL
 
 ## Why use pgferry instead of generic pgloader advice
 
-For SQL Server, the generic advice is especially weak: `pgloader`'s MSSQL support is thin and largely unmaintained, and most tutorials assume MySQL. `pgferry` is built for this pair:
+Most `pgloader` tutorials assume MySQL, so generic advice for SQL Server sources is thin. `pgferry` is built for this pair:
 
 - It introspects SQL Server through `sys.*` catalog views and applies SQL Server-specific conversions (UUID byte reordering, `datetime2`/`time` scale clamping, `money` → `numeric`).
-- It streams data with chunked, parallel `COPY` and **resumes** from a checkpoint — important over a hosted connection.
+- It streams data with chunked `COPY` and **resumes** an interrupted data load from a checkpoint — important over a hosted connection.
 - `pgferry plan` reports computed columns, skipped non-B-tree/filtered indexes, temporal tables, and `NEXT VALUE FOR` defaults *before* PostgreSQL is touched. See [how to read plan output](/operations/how-to-read-plan-output/).
 - It creates objects as the connecting role, sidestepping the ownership/`SET ROLE` errors a `pg_dump`-style restore hits against Supabase's non-superuser role.
 
 ## Destination prerequisites
 
-- A Supabase project (note its **project ref**) and the database password from **Project Settings → Database**.
+- A Supabase project (note its **project ref**) and the database password (reset it under **Database → Settings** if you never saved it).
 - Decide the target schema. SQL Server commonly uses `dbo`; pgferry can create and own any PostgreSQL schema name.
 - The Supabase `postgres` role is **not a superuser** but can create schemas, tables, indexes, FKs, sequences, and allow-listed extensions — everything pgferry needs.
 
@@ -50,27 +50,29 @@ datetime_as_timestamptz = false
 money_as_numeric = true
 ```
 
-`resume = true` requires `unlogged_tables = false`. On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/) for the `ALLOW_SNAPSHOT_ISOLATION` details.
+`resume = true` requires `unlogged_tables = false`.
+
+On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/) for the `ALLOW_SNAPSHOT_ISOLATION` details. It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Supabase DSN, TLS, pooling, and firewall notes
 
-Supabase exposes three connection types. Database name is always `postgres`.
+These are the three connection types that matter here; paid plans also have a transaction-mode dedicated pooler, which is no use for a migration either. Database name is always `postgres`.
 
 | Type | Host | Port | Username |
 | --- | --- | --- | --- |
 | Direct | `db.<ref>.supabase.co` | `5432` | `postgres` |
-| Session pooler (Supavisor) | `aws-0-<region>.pooler.supabase.com` | `5432` | `postgres.<ref>` |
-| Transaction pooler (Supavisor) | `aws-0-<region>.pooler.supabase.com` | `6543` | `postgres.<ref>` |
+| Session pooler (Supavisor) | `aws-<n>-<region>.pooler.supabase.com` | `5432` | `postgres.<ref>` |
+| Transaction pooler (Supavisor) | `aws-<n>-<region>.pooler.supabase.com` | `6543` | `postgres.<ref>` |
 
 - **Use the session pooler (5432) or the direct connection.** Both keep prepared statements and session state that pgferry's `COPY` and DDL pipeline need.
 - **Never use the transaction pooler (6543) for a migration** — transaction mode disables prepared statements and drops session settings.
 - **IPv4-only host?** The direct connection is IPv6-only without the paid IPv4 add-on; the **session pooler is IPv4-native**, so prefer it. Copy the exact host from the dashboard **Connect** dialog.
-- **TLS:** use `?sslmode=require`, or `sslmode=verify-full&sslrootcert=...` with the CA cert from **Project Settings → Database → SSL Configuration**.
+- **TLS:** use `?sslmode=require`, or `sslmode=verify-full&sslrootcert=...` with the CA cert from **Database → Settings → SSL Configuration**.
 
 Example session-pooler target DSN:
 
 ```bash
-export PGFERRY_TARGET_DSN='postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
+export PGFERRY_TARGET_DSN='postgresql://postgres.<ref>:<password>@aws-<n>-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
 export PGFERRY_SOURCE_DSN='sqlserver://user:pass@mssql-host:1433?database=source_db'
 ```
 
@@ -110,6 +112,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Verify computed columns and sequence-backed columns behave correctly on the target.
 - Confirm required extensions are enabled in **Database → Extensions**.
