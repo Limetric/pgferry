@@ -30,6 +30,7 @@ export PGFERRY_SOURCE_DSN='user:pass@tcp(mysql-host:3306)/source_db'
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
+resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "single_tx"
@@ -49,7 +50,7 @@ set_mode = "text"
 sanitize_json_null_bytes = true
 ```
 
-`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+`resume = true` lets an interrupted data load continue when you run the same config again ([what resume covers](/operations/when-resume-is-worth-it/#what-resume-covers)). It requires `unlogged_tables = false`, which also keeps loaded rows durable if the server restarts or fails over during the run.
 
 ## Source-specific caveats (MySQL)
 
@@ -74,7 +75,7 @@ Decide these on the MySQL side (full detail in the [MySQL guide](/guides/mysql/)
 2. Check the IP filter if you have restricted it.
 3. Generate a config with `pgferry wizard` or start from the snippet above, then export both DSNs.
 4. Run `pgferry plan migration.toml` and resolve every warning.
-5. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
+5. Run `pgferry migrate migration.toml`. If the data load is interrupted, run the same command again to continue it. After a failure that [resume does not cover](/operations/when-resume-is-worth-it/#what-resume-covers), drop the schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
 6. Recreate views, routines, and triggers via [hooks](/reference/hooks/).
 
 ## Validation and cutover notes
@@ -88,7 +89,7 @@ Decide these on the MySQL side (full detail in the [MySQL guide](/guides/mysql/)
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `cannot execute ... in a read-only transaction` | Disk nearly full | Move to a larger plan or add storage, drop the schema the failed run created, and run again |
+| `cannot execute ... in a read-only transaction` | Disk nearly full | Move to a larger plan or add storage, then run again to resume the load (if the load had finished, drop the schema that run created first) |
 | Connection times out from your host | Address blocked by the IP filter | Add it to the service's allowed addresses |
 | Certificate signed by unknown authority | `verify-ca` / `verify-full` without the project CA | Set `sslrootcert` to the downloaded `ca.pem` |
 | `too many connections` | Small plan with other clients connected | Lower `workers` / `index_workers` |

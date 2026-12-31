@@ -110,7 +110,7 @@ PlanetScale is MySQL, so the MySQL decisions apply — decide them deliberately 
 3. Create the Neon project/branch, copy the **direct** connection string, and disable scale-to-zero (raise the compute size for large data).
 4. Generate a config with `pgferry wizard` or start from the snippet above; export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning (skipped indexes, generated columns, required extensions).
-6. Run `pgferry migrate migration.toml`; rerun on interruption (`resume = true`).
+6. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
 7. Recreate views and triggers via [hooks](/reference/hooks/) (PlanetScale has no stored procedures to port).
 
 ## Validation and cutover checklist

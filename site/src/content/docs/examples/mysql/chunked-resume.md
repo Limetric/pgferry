@@ -35,6 +35,8 @@ pgferry plan migration.toml
 pgferry migrate migration.toml
 ```
 
+If the data load is interrupted, run `pgferry migrate migration.toml` again to continue it. See [what resume covers](/operations/when-resume-is-worth-it/#what-resume-covers).
+
 ## Why `unlogged_tables` is off
 
 Resume only makes sense when the target data survives crashes, so this pattern keeps tables logged on purpose.

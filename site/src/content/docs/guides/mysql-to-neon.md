@@ -101,7 +101,7 @@ See the [MySQL guide](/guides/mysql/) and [type mapping](/reference/type-mapping
 3. Generate a config with `pgferry wizard` or start from the snippet above.
 4. Export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning.
-6. Run `pgferry migrate migration.toml`. Rerun on interruption — `resume = true` continues from the checkpoint.
+6. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
 7. Recreate views, routines, and triggers via [hooks](/reference/hooks/).
 
 ## Validation and cutover checklist

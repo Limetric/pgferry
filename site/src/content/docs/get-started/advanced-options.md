@@ -31,7 +31,7 @@ The trade-off: `single_tx` runs sequentially instead of in parallel, so it's slo
 
 ## Resume and checkpointing
 
-Long migrations fail. Networks drop, disks fill, someone trips over a cable. When `resume = true`, pgferry writes a checkpoint after every chunk, and picks up where it left off on the next run.
+Long migrations fail. Networks drop, disks fill, someone trips over a cable. When `resume = true`, pgferry checkpoints the data load as it goes, and the next run picks up an interrupted load where it left off. Failures after the load are not resumable — see [what resume covers](/operations/when-resume-is-worth-it/#what-resume-covers).
 
 One thing to keep in mind: pair `resume = true` with `unlogged_tables = false`. Unlogged tables don't survive a PostgreSQL crash, which would defeat the purpose of resuming.
 

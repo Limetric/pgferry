@@ -30,6 +30,7 @@ export PGFERRY_SOURCE_DSN='user:pass@tcp(mysql-host:3306)/source_db'
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
+resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "single_tx"
@@ -52,7 +53,7 @@ sanitize_json_null_bytes = true
 
 `datetime_as_timestamptz = true` is the main difference from a plain destination: TimescaleDB recommends `timestamptz` for the column a hypertable is partitioned on, and pgferry otherwise maps MySQL `DATETIME` to `timestamp`. Only enable it if your `DATETIME` values can be read as instants; see the [type mapping reference](/reference/type-mapping/).
 
-`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+`resume = true` lets an interrupted data load continue when you run the same config again ([what resume covers](/operations/when-resume-is-worth-it/#what-resume-covers)). It requires `unlogged_tables = false`, which also keeps loaded rows durable if the server restarts or fails over during the run.
 
 ## Source-specific caveats (MySQL)
 
@@ -103,7 +104,7 @@ Tiger Cloud grows the disk for you, but a Standard service can only be resized o
 2. Generate a config with `pgferry wizard` or start from the snippet above, then export both DSNs.
 3. Run `pgferry plan migration.toml` and resolve every warning.
 4. Decide which tables become hypertables, and on which column; write the hook.
-5. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
+5. Run `pgferry migrate migration.toml`. If the data load is interrupted, run the same command again to continue it. After a failure that [resume does not cover](/operations/when-resume-is-worth-it/#what-resume-covers), drop the schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
 6. Recreate views, routines, and triggers via [hooks](/reference/hooks/).
 
 ## Validation and cutover notes
@@ -119,7 +120,7 @@ Tiger Cloud grows the disk for you, but a Standard service can only be resized o
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `cannot create a unique index without the column ...` | A key or unique index omits the partitioning column | Add the column to it, or leave the table as a plain table |
-| `terminating connection due to administrator command` | The load outran disk resizing | Wait, drop the schema the failed run created, and run again; ask support to pre-allocate storage |
+| `terminating connection due to administrator command` | The load outran disk resizing | Wait and run again to resume the load (if the load had finished, drop the schema that run created first); ask support to pre-allocate storage |
 | Writes rejected on a Free service | 1 GiB limit reached | Convert the service to Standard |
 | Connection refused or times out | Host missing from the IP allow list | Add your address to the attached list |
 

@@ -14,6 +14,8 @@ Hooks let you run your own PostgreSQL SQL at four controlled points in the migra
 | `before_fk` | After PKs and indexes, before FK creation | Orphan cleanup, data fixes that must happen before foreign keys |
 | `after_all` | After FKs, sequences, and optional triggers | Views, materialized views, validation queries, application-specific finishing work |
 
+A [resumed](/operations/when-resume-is-worth-it/#what-resume-covers) full migration does not run `before_data` again if it completed in the interrupted run. If the run failed inside it, every file runs again, so write those statements to tolerate that. `data_only` runs `before_data` on every attempt.
+
 ## Configuration
 
 ```toml
