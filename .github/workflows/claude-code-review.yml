@@ -37,6 +37,7 @@ jobs:
       marker-line: ${{ steps.scope.outputs.marker-line }}
       scope-instructions: ${{ steps.scope.outputs.scope-instructions }}
       prior-findings: ${{ steps.scope.outputs.prior-findings }}
+      prior-review-ids: ${{ steps.scope.outputs.prior-review-ids }}
     steps:
       - name: Checkout review scripts
         uses: actions/checkout@v7
@@ -79,23 +80,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIFF_BASE: ${{ needs.scope.outputs.diff-base }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          # The checked-out PR branch may predate the .gitignore entry for this
-          # directory, and a review action that finds a dirty working tree at the
-          # end of a run commits and pushes it onto the PR branch. Exclude the
-          # scratch directory per-checkout so that cannot happen on any branch.
-          mkdir -p .git/info
-          echo '/.review-scope/' >>.git/info/exclude
-          mkdir -p .review-scope
-          if [ -n "$DIFF_BASE" ]; then
-            gh api "repos/$GITHUB_REPOSITORY/compare/$DIFF_BASE...$HEAD_SHA" \
-              -H "Accept: application/vnd.github.v3.diff" >.review-scope/review.diff
-          else
-            gh pr diff "$PR_NUMBER" -R "$GITHUB_REPOSITORY" >.review-scope/review.diff
-          fi
-          echo "::notice::Review diff is $(wc -l <.review-scope/review.diff) lines."
+        run: .github/scripts/review-diff.sh
 
       - name: Setup Go
         uses: actions/setup-go@v7
@@ -183,8 +170,9 @@ jobs:
             The marker line is required in every case -- the next review round reads it
             to work out which commits it still has to look at. Reproduce it verbatim.
 
-            Use `gh pr view` and `gh pr diff` as needed to gather context before
-            commenting.
+            Use `gh pr view` as needed to gather context before commenting. Read the
+            diff from `.review-scope/` rather than running `gh pr diff`, which fails
+            on pull requests that change more than 300 files.
 
           claude_args: |
             --model claude-sonnet-5-6
@@ -213,3 +201,13 @@ jobs:
           else
             echo "::warning::The review comment is missing its state marker ($MARKER_LINE). The next round will fall back to reviewing the full diff."
           fi
+
+      # Superseded reviews are collapsed only now that this round's is posted.
+      - name: Collapse superseded reviews
+        if: always() && steps.review.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MARKER_LINE: ${{ needs.scope.outputs.marker-line }}
+          PRIOR_REVIEW_IDS: ${{ needs.scope.outputs.prior-review-ids }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: .github/scripts/collapse-reviews.sh
