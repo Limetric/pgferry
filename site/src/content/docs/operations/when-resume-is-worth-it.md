@@ -64,7 +64,9 @@ In `data_only` there is no ledger: the `COPY` commits before the checkpoint can 
 
 pgferry writes a durable marker before starting such a copy. A `data_only` resume that finds the marker refuses to continue, because it cannot tell whether zero rows or every row was committed. Deleting the checkpoint discards the progress of every table, so first return all target tables of the migration to their state before it (usually empty), then delete the file and rerun.
 
-A clean interrupt (`Ctrl+C`, or a failed run) clears the marker, since an unfinished `COPY` is rolled back. It stays after a hard crash, or when the connection failed while a `COPY` was committing — in that second case for chunked tables too.
+Chunked tables are marked the same way, from their first chunk until every chunk is recorded, because progress is saved in batches and a hard stop can leave committed chunks out of the checkpoint.
+
+A clean interrupt (one `Ctrl+C`, or a failed run) saves the progress and clears the marker, since an unfinished `COPY` is rolled back. It stays after a hard crash, a killed process or a second `Ctrl+C`, and when the connection failed while a `COPY` was committing.
 
 ## Resume assumes a stable source
 

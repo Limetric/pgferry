@@ -1176,3 +1176,63 @@ func TestCheckpointKeepsPlannedChunkCount(t *testing.T) {
 		t.Fatalf("status missing %q:\n%s", want, out.String())
 	}
 }
+
+func TestChunkedTableStaysMarkedUntilEveryChunkIsRecorded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint.json")
+	chunks := planChunks(1, 300, 100)
+	start := func() *persistentCheckpointManager {
+		t.Helper()
+		mgr, err := newPersistentCheckpointManager(path, nil)
+		if err != nil {
+			t.Fatalf("new manager: %v", err)
+		}
+		return mgr
+	}
+	// A run that ends without any further save is what a hard stop leaves behind.
+	refused := func() bool {
+		return start().PrepareTablePlan("orders", 1, 300, chunks) != nil
+	}
+	begin := func(mgr *persistentCheckpointManager) {
+		t.Helper()
+		if err := mgr.PrepareTablePlan("orders", 1, 300, chunks); err != nil {
+			t.Fatalf("PrepareTablePlan: %v", err)
+		}
+		if err := mgr.BeginChunkedTable("orders"); err != nil {
+			t.Fatalf("BeginChunkedTable: %v", err)
+		}
+	}
+
+	first := start()
+	begin(first)
+	if !refused() {
+		t.Fatal("a table with a chunk being copied must be refused after a hard stop")
+	}
+
+	// A clean stop saves what was recorded and drops the marker.
+	first.RecordChunk("orders", chunks[0], 100, len(chunks))
+	first.ClearInFlight()
+	if err := first.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if refused() {
+		t.Fatal("a cleanly stopped table must resume")
+	}
+
+	second := start()
+	begin(second)
+	second.RecordChunk("orders", chunks[1], 100, len(chunks))
+	if !refused() {
+		t.Fatal("a partly recorded table must stay marked")
+	}
+	// The last record is saved with the cleared marker, without another flush.
+	second.RecordChunk("orders", chunks[2], 100, len(chunks))
+	third := start()
+	if err := third.PrepareTablePlan("orders", 1, 300, chunks); err != nil {
+		t.Fatalf("a completed table must resume: %v", err)
+	}
+	for _, chunk := range chunks {
+		if !third.IsChunkCompleted("orders", chunk) {
+			t.Fatalf("chunk %d was not saved", chunk.Index)
+		}
+	}
+}

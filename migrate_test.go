@@ -345,6 +345,8 @@ func (m *fakeMigrationCheckpointManager) BeginFullTable(tableName string) error 
 	return m.beginFullTableErr
 }
 
+func (m *fakeMigrationCheckpointManager) BeginChunkedTable(string) error { return nil }
+
 func (m *fakeMigrationCheckpointManager) ClearInFlight() {
 	m.mu.Lock()
 	defer m.mu.Unlock()

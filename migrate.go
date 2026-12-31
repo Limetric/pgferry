@@ -124,6 +124,9 @@ func migrateDataParallel(ctx context.Context, cfg migrateDataConfig) error {
 				noteUncertainCommit(mgr, item.Table.SourceName, err)
 				return count, err
 			}
+			if err := mgr.BeginChunkedTable(item.Table.SourceName); err != nil {
+				return 0, err
+			}
 			progress.StartChunkedTable(item.Table.SourceName)
 			count, err := migrateChunkFromSource(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, *item.ChunkKey, item.Chunk, item.ColumnSelectList, item.PGCopyColumns, cfg.LogLevel, cfg.recorder(item.Table, &item.Chunk))
 			noteUncertainCommit(mgr, item.Table.SourceName, err)
@@ -499,6 +502,9 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 		}
 		if isTableMigrateLogLevel(cfg.LogLevel) {
 			log.Printf("  [%s] starting row copy", t.SourceName)
+		}
+		if err := mgr.BeginChunkedTable(t.SourceName); err != nil {
+			return err
 		}
 		var copied int64
 		for _, chunk := range chunksToCopy {

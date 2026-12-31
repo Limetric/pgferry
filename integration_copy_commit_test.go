@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -19,7 +20,8 @@ import (
 
 // commitDroppingProxy forwards to PostgreSQL and, once, loses the connection
 // after the server has committed a COPY but before the client hears of it.
-func commitDroppingProxy(t *testing.T, pgDSN string) (string, *atomic.Bool) {
+// onDrop, when not nil, runs first, while the client still waits.
+func commitDroppingProxy(t *testing.T, pgDSN string, onDrop func()) (string, *atomic.Bool) {
 	t.Helper()
 	target, err := url.Parse(pgDSN)
 	if err != nil || target.Host == "" {
@@ -50,6 +52,9 @@ func commitDroppingProxy(t *testing.T, pgDSN string) (string, *atomic.Bool) {
 				n, err := server.Read(buf)
 				if swallow.Load() {
 					// The server has answered the commit; hang up instead.
+					if onDrop != nil {
+						onDrop()
+					}
 					_ = client.Close()
 					return
 				}
@@ -159,7 +164,7 @@ func TestIntegration_SQLite_UncertainCopyCommit(t *testing.T) {
 				return n
 			}
 
-			proxyDSN, dropped := commitDroppingProxy(t, pgDSN)
+			proxyDSN, dropped := commitDroppingProxy(t, pgDSN, nil)
 			cfgPath := writeIntegrationConfig(t, t.TempDir(), fmt.Sprintf(`
 schema = %q
 data_only = true
@@ -193,5 +198,103 @@ dsn = %q
 				t.Fatalf("rows after the refused resume = %d, want 2", got)
 			}
 		})
+	}
+}
+
+const hardStopConfigEnv = "PGFERRY_TEST_HARD_STOP_CONFIG"
+
+// TestHardStopMigrationProcess is the process that
+// TestIntegration_SQLite_ResumeAfterHardStop kills.
+func TestHardStopMigrationProcess(t *testing.T) {
+	cfgPath := os.Getenv(hardStopConfigEnv)
+	if cfgPath == "" {
+		t.Skip("only runs as a child process")
+	}
+	runMigrationFromConfig(t, cfgPath)
+}
+
+func TestIntegration_SQLite_ResumeAfterHardStop(t *testing.T) {
+	pgDSN := os.Getenv("POSTGRES_DSN")
+	if pgDSN == "" {
+		t.Skip("POSTGRES_DSN env var required")
+	}
+	runResumeAfterHardStopScenario(t, pgDSN, "sqlite", filepath.Join(t.TempDir(), "hard_stop.db"), "none")
+}
+
+func TestIntegration_MySQL_ResumeAfterHardStopSingleTx(t *testing.T) {
+	mysqlDSN, pgDSN := requireMySQLAndPostgresDSNs(t)
+	// Other MySQL tests count the tables in this shared database.
+	t.Cleanup(func() { execResumeSource(t, "mysql", mysqlDSN, "DROP TABLE IF EXISTS hard_stop_events") })
+	runResumeAfterHardStopScenario(t, pgDSN, "mysql", mysqlDSN, "single_tx")
+}
+
+func runResumeAfterHardStopScenario(t *testing.T, pgDSN, sourceType, sourceDSN, snapshotMode string) {
+	t.Helper()
+	ctx := context.Background()
+
+	execResumeSource(t, sourceType, sourceDSN,
+		"DROP TABLE IF EXISTS hard_stop_events",
+		"CREATE TABLE hard_stop_events (id INT NOT NULL PRIMARY KEY, note VARCHAR(10))",
+		"INSERT INTO hard_stop_events VALUES (1,'a'), (2,'b'), (3,'c'), (4,'d')",
+	)
+
+	pool := openIntegrationPGPool(t, pgDSN)
+	t.Cleanup(pool.Close)
+	pgSchema := integrationSchemaName("inttest_hard_stop")
+	ensureDroppedSchema(t, pool, pgSchema)
+	t.Cleanup(func() { dropSchema(t, pool, pgSchema) })
+	// No primary key on the target, so nothing would reject a second copy.
+	for _, stmt := range []string{
+		"CREATE SCHEMA " + pgIdent(pgSchema),
+		"CREATE TABLE " + pgIdent(pgSchema) + ".hard_stop_events (id INTEGER, note TEXT)",
+	} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	rows := func() (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+pgIdent(pgSchema)+".hard_stop_events").Scan(&n); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		return n
+	}
+
+	// The child is killed between the first chunk's commit and anything it could
+	// record about it.
+	child := exec.Command(os.Args[0], "-test.run=^TestHardStopMigrationProcess$")
+	proxyDSN, dropped := commitDroppingProxy(t, pgDSN, func() { _ = child.Process.Kill() })
+	cfgPath := writeIntegrationConfig(t, t.TempDir(), fmt.Sprintf(`
+schema = %q
+data_only = true
+unlogged_tables = false
+resume = true
+chunk_size = 2
+workers = 1
+source_snapshot_mode = %q
+include_tables = ["hard_stop_events"]
+
+[source]
+type = %q
+dsn = %q
+
+[target]
+dsn = %q
+`, pgSchema, snapshotMode, sourceType, sourceDSN, proxyDSN))
+	child.Env = append(os.Environ(), hardStopConfigEnv+"="+cfgPath)
+	output, err := child.CombinedOutput()
+	if err == nil || !dropped.Load() {
+		t.Fatalf("child was not stopped (commit seen: %t):\n%s", dropped.Load(), output)
+	}
+	if got := rows(); got != 2 {
+		t.Fatalf("rows after the hard stop = %d, want 2", got)
+	}
+
+	err = runMigrationFromConfigExpectError(t, cfgPath)
+	if !strings.Contains(err.Error(), "all target tables") {
+		t.Fatalf("resume error = %v, want a refusal", err)
+	}
+	if got := rows(); got != 2 {
+		t.Fatalf("rows after the refused resume = %d, want 2", got)
 	}
 }
