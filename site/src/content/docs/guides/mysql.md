@@ -39,6 +39,9 @@ Once the MySQL side is sorted, these destination playbooks layer on the provider
 - [MySQL to Railway Postgres](/guides/mysql-to-railway-postgres/)
 - [MySQL to Render Postgres](/guides/mysql-to-render-postgres/)
 - [MySQL to PlanetScale Postgres](/guides/mysql-to-planetscale-postgres/)
+- [MySQL to Aiven for PostgreSQL](/guides/mysql-to-aiven-postgresql/)
+- [MySQL to Crunchy Bridge](/guides/mysql-to-crunchy-bridge/)
+- [MySQL to Timescale](/guides/mysql-to-timescale/)
 
 ## Migrating from a managed MySQL source?
 
