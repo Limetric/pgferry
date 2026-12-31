@@ -16,7 +16,7 @@ Use this guide when your source is **Azure SQL Database** (the managed PaaS offe
 Most `pgloader` tutorials assume MySQL, so generic advice for SQL Server sources is thin. `pgferry` is built for this pair:
 
 - It introspects Azure SQL through `sys.*` catalog views and applies SQL Server-specific conversions (UUID byte reordering, `datetime2`/`time` scale clamping, `money` → `numeric`).
-- It streams rows from SQL Server straight into PostgreSQL with chunked `COPY`, with no intermediate dump files.
+- It streams with chunked `COPY` and **resumes** an interrupted data load from a checkpoint — important over a hosted Supabase connection.
 - `pgferry plan` reports computed columns, skipped non-B-tree/filtered indexes, temporal tables, and `NEXT VALUE FOR` defaults *before* PostgreSQL is touched. See [how to read plan output](/operations/how-to-read-plan-output/).
 - It creates objects as the connecting role, sidestepping the ownership/`SET ROLE` errors a `pg_dump`-style restore hits against Supabase's non-superuser role.
 
@@ -32,6 +32,7 @@ Most `pgloader` tutorials assume MySQL, so generic advice for SQL Server sources
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
+resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "single_tx"
@@ -49,9 +50,9 @@ datetime_as_timestamptz = false
 money_as_numeric = true
 ```
 
-`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+`resume = true` requires `unlogged_tables = false`.
 
-`source_snapshot_mode = "single_tx"` uses SQL Server `SNAPSHOT` isolation — see the snapshot isolation note below. It copies tables one at a time; if source writes are paused, `"none"` copies them in parallel.
+`source_snapshot_mode = "single_tx"` uses SQL Server `SNAPSHOT` isolation — see the snapshot isolation note below. It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Azure SQL source connection, TLS, and firewall notes
 
@@ -127,7 +128,7 @@ These come from the SQL Server side (full detail in the [MSSQL guide](/guides/ms
 3. Create the Supabase project and copy the session-pooler connection string; `alter role postgres set statement_timeout = '0';`.
 4. Generate a config with `pgferry wizard` or start from the snippet above; export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning (computed columns, skipped indexes, sequence defaults, temporal tables).
-6. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
+6. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
 7. Recreate views, routines, triggers, and `NEXT VALUE FOR` defaults via [hooks](/reference/hooks/).
 
 ## Validation and cutover checklist

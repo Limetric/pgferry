@@ -27,6 +27,8 @@ dsn = "/path/to/database.db"
 dsn = "postgres://postgres:postgres@127.0.0.1:5432/target_db?sslmode=disable"
 ```
 
+If the data load is interrupted, run `pgferry migrate migration.toml` again to continue it. See [what resume covers](/operations/when-resume-is-worth-it/#what-resume-covers).
+
 ## SQLite note
 
 SQLite still runs with one effective worker, but chunking keeps resume and progress tracking useful.

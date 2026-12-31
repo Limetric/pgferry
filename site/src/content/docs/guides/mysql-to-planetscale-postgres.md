@@ -21,7 +21,8 @@ For source-side behavior that is not PlanetScale-specific, read the generic [MyS
 PlanetScale's Postgres import tools (`pg_dump`/`pg_restore`, WAL streaming, pgcopydb) need a Postgres source, so they do nothing for MySQL. The generic cross-engine tool is `pgloader`. With `pgferry` you get:
 
 - MySQL enums, sets, unsigned integers, `tinyint(1)`, and zero dates as explicit, documented knobs.
-- `pgferry` streams with chunked `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight.
+- Resume for an interrupted data load, which `pgloader` does not have.
+- `pgferry` streams with chunked `COPY`, checkpoints for `resume`, and runs a [`plan`](/operations/how-to-read-plan-output/) preflight.
 - `pgferry` creates objects as the connecting role, so you avoid the ownership/`SET ROLE` errors PlanetScale's docs warn about for non-superuser restores (their guidance to use `--no-owner --no-privileges` is a `pg_dump` concern that simply does not arise with pgferry).
 
 ## Destination prerequisites
@@ -36,6 +37,7 @@ PlanetScale's Postgres import tools (`pg_dump`/`pg_restore`, WAL streaming, pgco
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
+resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "single_tx"
@@ -55,9 +57,9 @@ set_mode = "text"
 sanitize_json_null_bytes = true
 ```
 
-`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)).
 
-`source_snapshot_mode = "single_tx"` gives one consistent read view of a live source. It copies tables one at a time; if source writes are paused, `"none"` copies them in parallel.
+`source_snapshot_mode = "single_tx"` gives one consistent read view of a live source. It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## PlanetScale Postgres DSN, TLS, pooling, and firewall notes
 
@@ -97,7 +99,7 @@ Decide these on the MySQL side (full detail in the [MySQL guide](/guides/mysql/)
 3. Generate a config with `pgferry wizard` or start from the snippet above.
 4. Export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning.
-6. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
+6. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
 7. Recreate views, routines, and triggers via [hooks](/reference/hooks/).
 
 ## Validation and cutover checklist

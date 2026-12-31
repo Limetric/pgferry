@@ -331,6 +331,9 @@ func (m *fakeMigrationCheckpointManager) IsChunkCompleted(tableName string, chun
 	return false
 }
 
+func (m *fakeMigrationCheckpointManager) CheckEmptyTable(string) error { return nil }
+func (m *fakeMigrationCheckpointManager) MarkUncertain(string)         {}
+
 func (m *fakeMigrationCheckpointManager) PrepareTablePlan(string, int64, int64, []Chunk) error {
 	return nil
 }

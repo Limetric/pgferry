@@ -9,7 +9,7 @@ SQLite is the easygoing one of the bunch — no live server to wrestle, no repli
 
 - [minimal-safe example](/examples/sqlite/minimal-safe/)
 - [recreate-fast example](/examples/sqlite/recreate-fast/)
-- [chunked-resume example](/examples/sqlite/chunked-resume/) — chunking and checkpoints for large tables (a CLI rerun of a full migration cannot resume yet, [#329](https://github.com/Limetric/pgferry/issues/329))
+- [chunked-resume example](/examples/sqlite/chunked-resume/)
 
 ## SQLite-specific realities
 

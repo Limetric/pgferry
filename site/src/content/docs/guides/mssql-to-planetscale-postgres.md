@@ -16,7 +16,7 @@ Use this guide when your source is **Microsoft SQL Server** and your destination
 PlanetScale's documented import paths (`pg_dump`/`pg_restore`, WAL streaming, pgcopydb, Cloudflare D1) do not read a SQL Server source. `pgferry` reads SQL Server directly:
 
 - It introspects SQL Server via `sys.*` catalog views and applies SQL Server-specific conversions (UUID byte reordering, `datetime2`/`time` scale clamping, `money` → `numeric`).
-- It streams with chunked `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight.
+- It streams with chunked `COPY`, checkpoints for `resume`, and runs a [`plan`](/operations/how-to-read-plan-output/) preflight.
 - It creates objects as the connecting role, so PlanetScale's `--no-owner --no-privileges` ownership caveats (a `pg_dump` concern) simply do not arise.
 
 ## Destination prerequisites
@@ -31,6 +31,7 @@ PlanetScale's documented import paths (`pg_dump`/`pg_restore`, WAL streaming, pg
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
+resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "single_tx"
@@ -48,9 +49,9 @@ datetime_as_timestamptz = false
 money_as_numeric = true
 ```
 
-`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+`resume = true` requires `unlogged_tables = false`.
 
-On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/). It copies tables one at a time; if source writes are paused, `"none"` copies them in parallel.
+On MSSQL, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation — see the [MSSQL guide](/guides/mssql/). It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## PlanetScale Postgres DSN, TLS, pooling, and firewall notes
 
@@ -92,7 +93,7 @@ These come from the MSSQL side (full detail in the [MSSQL guide](/guides/mssql/)
 3. Generate a config with `pgferry wizard` or start from the snippet above.
 4. Export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning.
-6. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
+6. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
 7. Recreate views, routines, triggers, and `NEXT VALUE FOR` defaults via [hooks](/reference/hooks/).
 
 ## Validation and cutover checklist

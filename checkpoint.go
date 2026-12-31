@@ -24,6 +24,11 @@ type CheckpointState struct {
 	StartedAt     time.Time                   `json:"started_at"`
 	Compatibility *checkpointCompatibility    `json:"compatibility,omitempty"`
 	Tables        map[string]*TableCheckpoint `json:"tables"`
+	// SchemaMarker names a full migration's resume ledger in the target, which ties
+	// the checkpoint to the schema the run created, and BeforeDataDone records that its before_data hooks ran.
+	// Both are unused by data_only.
+	SchemaMarker   string `json:"schema_marker,omitempty"`
+	BeforeDataDone bool   `json:"before_data_done,omitempty"`
 }
 
 // TableCheckpoint tracks per-table progress.
@@ -285,9 +290,16 @@ type checkpointManager interface {
 	// key range moved. Chunk ordinals are only meaningful relative to the key range
 	// they were planned over, so a moved range silently redefines them.
 	PrepareTablePlan(tableName string, min, max int64, chunks []Chunk) error
+	// CheckEmptyTable fails the resume when a chunked table holds no rows now but
+	// was planned over a key range before: there is no plan to compare that with,
+	// and whatever was copied then would stay in the target.
+	CheckEmptyTable(tableName string) error
 	// BeginFullTable durably marks a full-table copy as started, and refuses the
 	// resume if a previous run crashed while copying this table.
 	BeginFullTable(tableName string) error
+	// MarkUncertain keeps a table marked because a commit into it may or may not
+	// have taken effect, so that a resume refuses it.
+	MarkUncertain(tableName string)
 	// ClearInFlight drops in-flight markers on a clean exit, where any unfinished
 	// COPY rolled back.
 	ClearInFlight()
@@ -319,6 +331,8 @@ func (n *noopCheckpointManager) Cleanup() error                        { return 
 func (n *noopCheckpointManager) PrepareTablePlan(string, int64, int64, []Chunk) error { return nil }
 func (n *noopCheckpointManager) BeginFullTable(string) error                          { return nil }
 func (n *noopCheckpointManager) ClearInFlight()                                       {}
+func (n *noopCheckpointManager) CheckEmptyTable(string) error                         { return nil }
+func (n *noopCheckpointManager) MarkUncertain(string)                                 {}
 
 const (
 	// checkpointFlushCount is the number of completed items before a flush is triggered.
@@ -385,7 +399,10 @@ func newPersistentCheckpointManager(path string, compat *checkpointCompatibility
 	}
 
 	if loaded != nil {
-		log.Printf("resuming from checkpoint (started %s)", loaded.StartedAt.Format(time.RFC3339))
+		// A full migration writes an empty checkpoint before its first load.
+		if len(loaded.Tables) > 0 {
+			log.Printf("resuming from checkpoint (started %s)", loaded.StartedAt.Format(time.RFC3339))
+		}
 		if loaded.Compatibility != nil && loaded.Compatibility.Fingerprint != "" {
 			log.Printf("checkpoint compatibility fingerprint: %s", loaded.Compatibility.Fingerprint)
 		}
@@ -439,6 +456,9 @@ func (m *persistentCheckpointManager) IsChunkCompleted(tableName string, chunk C
 // longer match the freshly built plan, rather than silently skipping or re-copying
 // rows.
 func (m *persistentCheckpointManager) PrepareTablePlan(tableName string, min, max int64, chunks []Chunk) error {
+	if m.loadedInFlight[tableName] {
+		return m.unknownOutcomeError(tableName)
+	}
 	if recorded, ok := m.loadedKeyRanges[tableName]; ok {
 		if recorded.Min != min || recorded.Max != max {
 			return fmt.Errorf(
@@ -477,6 +497,17 @@ func (m *persistentCheckpointManager) PrepareTablePlan(tableName string, min, ma
 	return nil
 }
 
+func (m *persistentCheckpointManager) CheckEmptyTable(tableName string) error {
+	recorded, ok := m.loadedKeyRanges[tableName]
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf(
+		"table %s: the source table is empty now but held keys %d..%d when the checkpoint was written; "+
+			"delete %s and rerun the migration, or resume against an unchanged source",
+		tableName, recorded.Min, recorded.Max, m.path)
+}
+
 // BeginFullTable durably records that a full-table copy is starting.
 //
 // The COPY commits in PostgreSQL before the checkpoint records it. If the process
@@ -490,11 +521,7 @@ func (m *persistentCheckpointManager) PrepareTablePlan(tableName string, min, ma
 // that did not complete was rolled back. Only a hard crash leaves it set.
 func (m *persistentCheckpointManager) BeginFullTable(tableName string) error {
 	if m.loadedInFlight[tableName] {
-		return fmt.Errorf(
-			"table %s: a previous run was interrupted while copying this table and did not record the outcome, "+
-				"so it may hold a partial or complete copy already; resuming could duplicate every row in it. "+
-				"Delete %s and rerun the migration (or empty the target table first)",
-			tableName, m.path)
+		return m.unknownOutcomeError(tableName)
 	}
 
 	m.mu.Lock()
@@ -507,6 +534,29 @@ func (m *persistentCheckpointManager) BeginFullTable(tableName string) error {
 	// marker that is not durable before the COPY starts cannot detect the crash it
 	// exists to detect.
 	return m.flushNow()
+}
+
+func (m *persistentCheckpointManager) unknownOutcomeError(tableName string) error {
+	return fmt.Errorf(
+		"table %s: a previous run stopped while copying this table without learning the outcome, "+
+			"so it may hold some or all of those rows already; resuming could duplicate them. "+
+			"Deleting %s discards the progress of every table, so first return all target tables of this migration "+
+			"to their state before it (usually empty), then delete the file and rerun",
+		tableName, m.path)
+}
+
+// MarkUncertain marks the table like an interrupted copy, and takes it out of
+// this run's own markers so that ClearInFlight leaves it set.
+func (m *persistentCheckpointManager) MarkUncertain(tableName string) {
+	m.mu.Lock()
+	m.state.beginFullTable(tableName)
+	delete(m.ownInFlight, tableName)
+	m.dirty = true
+	m.mu.Unlock()
+
+	if err := m.flushNow(); err != nil {
+		log.Printf("WARN: failed to save checkpoint: %v; do not resume, table %s may already hold the last rows copied into it", err, tableName)
+	}
 }
 
 // ClearInFlight drops only the in-flight markers this run set. Any COPY still
@@ -564,11 +614,8 @@ func (m *persistentCheckpointManager) shouldFlush() bool {
 	return m.unflushed >= checkpointFlushCount || time.Since(m.lastFlush) >= checkpointFlushInterval
 }
 
-// Flush writes pending checkpoint state to disk. Only one flush runs at a time
-// (guarded by m.flushing) to prevent concurrent writes from racing on file
-// rename. The unflushed counter is decremented by the snapshot count rather
-// than zeroed, so records added during the write are preserved for the next
-// flush cycle. Counters are reset only after a successful write.
+// Flush writes pending checkpoint state to disk, unless another flush is already
+// running.
 func (m *persistentCheckpointManager) Flush() error {
 	m.mu.Lock()
 	if !m.dirty || m.flushing {
@@ -576,41 +623,24 @@ func (m *persistentCheckpointManager) Flush() error {
 		return nil
 	}
 	m.flushing = true
-	flushedCount := m.unflushed
-	data, err := json.Marshal(m.state)
 	m.mu.Unlock()
 
-	if err != nil {
-		m.mu.Lock()
-		m.flushing = false
-		m.mu.Unlock()
-		return fmt.Errorf("marshal checkpoint: %w", err)
-	}
-
-	m.writeMu.Lock()
-	writeErr := writeCheckpointFile(m.path, data)
-	m.writeMu.Unlock()
+	err := m.flushNow()
 
 	m.mu.Lock()
 	m.flushing = false
-	if writeErr == nil {
-		// Clamp as flushNow does: the two snapshot m.unflushed independently, so an
-		// interleave can subtract the same records twice and drive the counter
-		// negative, which would delay the next count-triggered flush.
-		m.unflushed -= flushedCount
-		if m.unflushed < 0 {
-			m.unflushed = 0
-		}
-		m.dirty = m.unflushed > 0
-		m.lastFlush = time.Now()
-	}
 	m.mu.Unlock()
-	return writeErr
+	return err
 }
 
 // flushNow writes the current state and waits for it to be durable. Unlike Flush,
 // it never skips because another flush is in progress: callers rely on it for the
 // durability guarantee, not merely for eventual persistence.
+//
+// writeMu is held from the snapshot to the end of the write, so an older snapshot
+// can never overwrite a newer one. The state counts as clean from the snapshot
+// on, so a change made during the write stays pending, and the unflushed counter
+// is reduced by what was written rather than zeroed.
 func (m *persistentCheckpointManager) flushNow() error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
@@ -618,23 +648,26 @@ func (m *persistentCheckpointManager) flushNow() error {
 	m.mu.Lock()
 	flushedCount := m.unflushed
 	data, err := json.Marshal(m.state)
+	m.dirty = false
 	m.mu.Unlock()
-	if err != nil {
-		return fmt.Errorf("marshal checkpoint: %w", err)
-	}
 
-	if writeErr := writeCheckpointFile(m.path, data); writeErr != nil {
-		return writeErr
+	if err != nil {
+		err = fmt.Errorf("marshal checkpoint: %w", err)
+	} else {
+		err = writeCheckpointFile(m.path, data)
 	}
 
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err != nil {
+		m.dirty = true
+		return err
+	}
 	m.unflushed -= flushedCount
 	if m.unflushed < 0 {
 		m.unflushed = 0
 	}
-	m.dirty = m.unflushed > 0
 	m.lastFlush = time.Now()
-	m.mu.Unlock()
 	return nil
 }
 

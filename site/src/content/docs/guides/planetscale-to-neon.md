@@ -15,6 +15,7 @@ Use this guide when your source is a **PlanetScale MySQL/Vitess** database and y
 
 Much "planetscale to postgres" advice points at `pgloader`. With `pgferry` you get:
 
+- `pgloader` has no resume; with `resume = true`, `pgferry` continues an interrupted data load.
 - MySQL enums, sets, unsigned integers, `tinyint(1)`, and zero dates are explicit, documented knobs in `pgferry`.
 - `pgferry` streams with chunked `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight that surfaces skipped indexes, generated columns, and required extensions before PostgreSQL is touched.
 - `pgferry` creates objects as the connecting role, avoiding the ownership/`SET ROLE` errors `pg_dump`/`pg_restore` hit against Neon's non-superuser role.
@@ -31,6 +32,7 @@ Much "planetscale to postgres" advice points at `pgloader`. With `pgferry` you g
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
+resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "none"
@@ -50,7 +52,7 @@ set_mode = "text"
 sanitize_json_null_bytes = true
 ```
 
-`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)). On a Vitess source, read the snapshot strategy below before changing `source_snapshot_mode`.
 
 ## PlanetScale source connection, TLS, and Vitess constraints
 
@@ -65,7 +67,7 @@ export PGFERRY_SOURCE_DSN='<user>:pscale_pw_<...>@tcp(aws.connect.psdb.cloud:330
   - Stored procedures, functions, triggers, and events are unsupported, and **foreign keys** were unsupported for most of PlanetScale's history (they require opt-in on recent versions). Your schema may have *no* FKs to migrate — that is expected, not a pgferry omission.
   - PlanetScale caps a query at 100,000 returned rows and 64 MiB of results, and a transaction at 20 seconds ([system limits](https://planetscale.com/docs/vitess/troubleshooting/system-limits)).
 - **Snapshot strategy.** Use `source_snapshot_mode = "none"` and pause writes for a consistent copy. `single_tx` only works if the whole copy finishes within the 20-second transaction limit.
-- **Chunking and the row cap.** pgferry reads a table with a single-column integer primary key in ranges of `chunk_size` keys, so the default `100000` stays within the row cap; lower it if wide rows exceed 64 MiB. Any other table is read with one query, which fails above either limit. PlanetScale's `OLAP` workload mode lifts these limits and can be set by appending `&workload=%27olap%27` to the source DSN. PlanetScale advises against it and pgferry is not tested against it, so rehearse first.
+- **Chunking and the row cap.** pgferry reads a table with a single-column integer primary key, other than `bigint unsigned`, in ranges of `chunk_size` keys, so the default `100000` stays within the row cap; lower it if wide rows exceed 64 MiB. A key range spanning more than a million chunks (100 billion keys at the default) is split into wider ranges, with a warning, and those can exceed the cap. Any other table, including one keyed on `bigint unsigned`, is read with one query, which fails above either limit. PlanetScale's `OLAP` workload mode lifts these limits and can be set by appending `&workload=%27olap%27` to the source DSN. PlanetScale advises against it and pgferry is not tested against it, so rehearse first.
 - **Keeping load off production.** A plain development branch copies the schema only. To read from a copy, use Data Branching or restore a backup into a branch; it holds data as of that backup and is billed.
 - **IP restrictions** are an opt-in PlanetScale feature (default open). If you have enabled them, add your migration host's egress IP.
 
@@ -106,11 +108,11 @@ PlanetScale is MySQL, so the MySQL decisions apply — decide them deliberately 
 ## Step-by-step PlanetScale to Neon migration flow
 
 1. Copy a PlanetScale connection string (`pscale_pw_` password) and confirm `tls=true` connects.
-2. Plan a write pause, and check for large tables without a single-column integer primary key.
+2. Plan a write pause, and check for large tables that are not chunked: those without a single-column integer primary key, and those keyed on `bigint unsigned`.
 3. Create the Neon project/branch, copy the **direct** connection string, and disable scale-to-zero if your plan allows it (raise the compute size for large data).
 4. Generate a config with `pgferry wizard` or start from the snippet above; export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning (skipped indexes, generated columns, required extensions).
-6. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
+6. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
 7. Recreate views and triggers via [hooks](/reference/hooks/) (PlanetScale supports no stored procedures or triggers, so there are none to port).
 
 ## Validation and cutover checklist

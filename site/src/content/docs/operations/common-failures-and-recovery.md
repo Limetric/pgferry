@@ -12,19 +12,22 @@ description: Recover from common pgferry failures — unsupported types, FK erro
 | `data_only` reports no sequence found for an auto-increment column | give the column a `DEFAULT nextval(...)` on the target schema's sequence or define it as identity, then rerun |
 | FK creation fails | inspect orphan data or use `before_fk` hooks |
 | missing extension | install the extension or change the mapping |
-| interrupted long run | rerun with the same config if `resume = true` |
+| interrupted data load | rerun with the same config if `resume = true` |
+| failure after the data load (hooks, keys, indexes, foreign keys) | fix the cause, drop the schema that run created, and migrate again |
 | dropped connection mid-copy | pgferry retries the affected chunk automatically; if it still fails, rerun with `resume = true` |
 | broken semantic object after migration | recreate it with hooks or separate DDL |
 
 ## Interrupting a run
 
-Press `Ctrl+C` (or send `SIGTERM`) to stop a migration cleanly. pgferry cancels its workers, saves the checkpoint, and exits. With `resume = true`, the next run picks up from the completed chunks instead of redoing them.
+Press `Ctrl+C` (or send `SIGTERM`) to stop a migration cleanly. pgferry cancels its workers, saves the checkpoint, and exits. With `resume = true`, a run stopped during the data load picks up from the completed chunks instead of redoing them. [What resume covers](/operations/when-resume-is-worth-it/#what-resume-covers) lists what it cannot continue.
 
-Press `Ctrl+C` a second time to abort immediately. That skips the checkpoint save, so progress since the last flush is lost and the resumed run repeats it.
+Press `Ctrl+C` a second time to abort immediately. That skips the checkpoint save. A full migration loses nothing, because the target records what was committed; in `data_only`, progress since the last save is lost and the resumed run repeats it.
 
 ## Transient connection failures
 
 Connection-level failures during the data copy — a dropped socket, a managed-database failover, a target briefly refusing connections — are retried automatically with exponential backoff before the run is failed. Each chunk is copied in its own transaction and rolls back cleanly on error, so a retried chunk cannot duplicate rows.
+
+The one exception is a connection that fails while that transaction is committing: the rows may or may not be there. pgferry does not retry such a copy. The run fails and says so. Because a new run loads every table again, first return all target tables of the migration to their state before it (usually empty), or drop the schema it created. With `resume = true` in `data_only`, the checkpoint keeps that table marked and the next run refuses it: reset the tables, delete the checkpoint file, and run again. A full migration with `resume = true` needs no check, because its ledger records what was committed: run it again.
 
 Retries apply to the parallel copy path. `source_snapshot_mode = "single_tx"` holds one long-lived source transaction, and reconnecting would silently replace its snapshot, so a lost connection there fails the run instead — rerun with `resume = true`.
 

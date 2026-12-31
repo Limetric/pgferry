@@ -397,8 +397,28 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 		}
 	}
 
-	// 4. Create schema based on configured conflict behavior
-	if !cfg.DataOnly {
+	// 4. Create schema based on configured conflict behavior. A full migration
+	// with a checkpoint continues in the schema the interrupted run created.
+	resumableFull := cfg.Resume && !cfg.DataOnly
+	checkpointFile := checkpointPath(cfg.configDir)
+	var interrupted *CheckpointState
+	var ledger *resumeLedger
+	if resumableFull {
+		stage = "schema"
+		unlock, err := lockResumeTarget(ctx, pgPool, cfg.Schema)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		interrupted, ledger, err = loadInterruptedRun(ctx, pgPool, checkpointFile, cfg.Schema, resumeCompatibility)
+		if err != nil {
+			return err
+		}
+	}
+	if interrupted != nil {
+		log.Printf("resuming the data load into schema '%s'; skipping schema and table creation", cfg.Schema)
+	}
+	if !cfg.DataOnly && interrupted == nil {
 		stage = "schema"
 		log.Printf("preparing schema '%s'...", cfg.Schema)
 		if err := prepareTargetSchema(ctx, pgPool, cfg.Schema, cfg.OnSchemaExists); err != nil {
@@ -417,6 +437,12 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 		log.Printf("creating tables...")
 		if err := createTables(ctx, pgPool, schema, cfg.Schema, cfg.UnloggedTables, cfg.PreserveDefaults, typeMap, src); err != nil {
 			return fmt.Errorf("create tables: %w", err)
+		}
+		if resumableFull {
+			ledger, err = startResumableRun(ctx, pgPool, checkpointFile, cfg.Schema, resumeCompatibility)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -439,7 +465,19 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 				return setTriggers(ctx, pgPool, schema, cfg.Schema, enable)
 			},
 			func() error {
-				return loadAndExecSQLFiles(ctx, pgPool, cfg, cfg.Hooks.BeforeData, "before_data")
+				if interrupted != nil && interrupted.BeforeDataDone {
+					if len(cfg.Hooks.BeforeData) > 0 {
+						log.Printf("skipping before_data hooks: they completed in the interrupted run")
+					}
+					return nil
+				}
+				if err := loadAndExecSQLFiles(ctx, pgPool, cfg, cfg.Hooks.BeforeData, "before_data"); err != nil {
+					return err
+				}
+				if resumableFull {
+					return recordBeforeDataDone(checkpointFile)
+				}
+				return nil
 			},
 			func() error {
 				return runTruncateBeforeCopy(ctx, pgPool, cfg, schema)
@@ -464,6 +502,7 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 					ConfigDir:           cfg.configDir,
 					LogLevel:            opts.LogLevel,
 					ResumeCompatibility: resumeCompatibility,
+					Ledger:              ledger,
 				})
 			},
 			func() error {

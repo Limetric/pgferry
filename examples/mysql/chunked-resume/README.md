@@ -33,7 +33,7 @@ non-numeric keys, no PK) fall back to full-table copy.
 
 Progress is saved to `pgferry_checkpoint.json` in the same directory as the
 TOML config file. The checkpoint is atomically updated in batches during the
-run and deleted on successful completion.
+run and deleted once the data load succeeds.
 
 ## Usage
 
@@ -41,6 +41,8 @@ run and deleted on successful completion.
 pgferry examples/mysql/chunked-resume/migration.toml
 ```
 
-If interrupted, simply rerun the same command to resume.
+If the data load is interrupted, rerun the same command to resume. A failure after
+the load (hooks, keys, indexes, foreign keys) is not resumable; see
+[what resume covers](https://www.pgferry.com/operations/when-resume-is-worth-it/#what-resume-covers).
 
 Edit the `[source]` and `[target]` DSNs to match your environment before running.

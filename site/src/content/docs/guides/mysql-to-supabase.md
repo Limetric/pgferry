@@ -15,8 +15,9 @@ Use this guide when you have a live MySQL database (self-hosted, RDS, Aurora MyS
 
 Most "mysql to supabase" walkthroughs reach for `pgloader`. With `pgferry` you get:
 
+- `pgloader` has no resume — a dropped connection (common over a hosted pooler) means starting over.
 - MySQL enums, sets, unsigned integers, `tinyint(1)` booleans, and zero dates need deliberate decisions. `pgferry` exposes each as an explicit, documented knob.
-- `pgferry` streams data with chunked `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight so you see skipped indexes, generated columns, and required extensions *before* PostgreSQL is touched.
+- `pgferry` streams data with chunked `COPY`, checkpoints progress for `resume`, and runs a [`plan`](/operations/how-to-read-plan-output/) preflight so you see skipped indexes, generated columns, and required extensions *before* PostgreSQL is touched.
 - `pgferry` creates every object as the connecting role, so you never hit the ownership/`SET ROLE` errors that `pg_dump`/`pg_restore` throw against a non-superuser managed role.
 
 ## Destination prerequisites
@@ -32,6 +33,7 @@ Most "mysql to supabase" walkthroughs reach for `pgloader`. With `pgferry` you g
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
+resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "single_tx"
@@ -51,9 +53,9 @@ set_mode = "text"
 sanitize_json_null_bytes = true
 ```
 
-`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)).
 
-`source_snapshot_mode = "single_tx"` gives one consistent read view while the MySQL source stays live — see [how to choose snapshot mode](/operations/how-to-choose-snapshot-mode/). It copies tables one at a time; if source writes are paused, `"none"` copies them in parallel.
+`source_snapshot_mode = "single_tx"` gives one consistent read view while the MySQL source stays live — see [how to choose snapshot mode](/operations/how-to-choose-snapshot-mode/). It copies tables one at a time, and the snapshot lasts for one run only; if source writes are paused, `"none"` copies them in parallel.
 
 ## Supabase DSN, TLS, pooling, and firewall notes
 
@@ -111,7 +113,7 @@ See the [MySQL guide](/guides/mysql/) and [type mapping](/reference/type-mapping
 3. Generate a config with `pgferry wizard`, or start from the snippet above.
 4. Export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every reported warning (skipped indexes, generated columns, required extensions).
-6. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
+6. Run `pgferry migrate migration.toml`. If the data load is interrupted, rerun the same command — `resume = true` [continues it](/operations/when-resume-is-worth-it/#what-resume-covers).
 7. Recreate views, routines, and triggers via [hooks](/reference/hooks/) — pgferry migrates tables, data, indexes, FKs, and sequences, not application logic.
 
 ## Validation and cutover checklist

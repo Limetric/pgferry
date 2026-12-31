@@ -31,6 +31,8 @@ time, but chunking still provides resume capability and progress tracking.
 pgferry examples/sqlite/chunked-resume/migration.toml
 ```
 
-If interrupted, simply rerun the same command to resume.
+If the data load is interrupted, rerun the same command to resume. A failure after
+the load (hooks, keys, indexes, foreign keys) is not resumable; see
+[what resume covers](https://www.pgferry.com/operations/when-resume-is-worth-it/#what-resume-covers).
 
 Edit the `[source]` DSN and `[target]` DSN to match your environment before running.
