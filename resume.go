@@ -34,7 +34,8 @@ var errResumeLockHeld = errors.New("another pgferry run with resume = true is lo
 //
 // The lock goes with its connection, for example in a failover that the data copy
 // itself survives by retrying. It is then taken again, and the returned context
-// is cancelled if another run got there first. release frees the lock.
+// is cancelled if another run got there first. Only release frees the lock: an
+// interrupted run keeps it while it winds down and saves its checkpoint.
 func lockResumeTarget(ctx context.Context, pool *pgxpool.Pool, pgSchema string) (context.Context, func(), error) {
 	conn, err := acquireResumeLock(ctx, pool, pgSchema)
 	if err != nil {
@@ -46,7 +47,6 @@ func lockResumeTarget(ctx context.Context, pool *pgxpool.Pool, pgSchema string) 
 	interval := resumeLockCheckInterval
 	go func() {
 		defer close(done)
-		defer func() { closeResumeLock(conn) }()
 
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -85,6 +85,7 @@ func lockResumeTarget(ctx context.Context, pool *pgxpool.Pool, pgSchema string) 
 	return runCtx, func() {
 		cancel()
 		<-done
+		closeResumeLock(conn)
 	}, nil
 }
 

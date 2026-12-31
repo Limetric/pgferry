@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -300,5 +301,44 @@ WHERE locktype = 'advisory' AND objsubid = 2 AND granted = $2
 	case <-runCtx.Done():
 	case <-time.After(10 * time.Second):
 		t.Fatal("run not cancelled although another one holds the lock")
+	}
+}
+
+func TestIntegration_SQLite_ResumeLockHeldUntilReleased(t *testing.T) {
+	pgDSN := os.Getenv("POSTGRES_DSN")
+	if pgDSN == "" {
+		t.Skip("POSTGRES_DSN env var required")
+	}
+	pool := openIntegrationPGPool(t, pgDSN)
+	t.Cleanup(pool.Close)
+	pgSchema := integrationSchemaName("inttest_resume_lock_held")
+
+	ctx, interrupt := context.WithCancel(context.Background())
+	runCtx, release, err := lockResumeTarget(ctx, pool, pgSchema)
+	if err != nil {
+		t.Fatalf("lock target: %v", err)
+	}
+	// Ctrl+C: the run is cancelled but has not saved its checkpoint yet.
+	interrupt()
+	<-runCtx.Done()
+	time.Sleep(100 * time.Millisecond)
+	if _, _, err := lockResumeTarget(context.Background(), pool, pgSchema); !errors.Is(err, errResumeLockHeld) {
+		t.Fatalf("second lock during wind-down: %v, want %v", err, errResumeLockHeld)
+	}
+
+	release()
+	waitCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	// The server frees the lock shortly after the connection closes.
+	for {
+		_, again, err := lockResumeTarget(waitCtx, pool, pgSchema)
+		if err == nil {
+			again()
+			return
+		}
+		if !errors.Is(err, errResumeLockHeld) {
+			t.Fatalf("lock after release: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
