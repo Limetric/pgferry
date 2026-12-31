@@ -208,6 +208,11 @@ before_data = ["before_data.sql"]
 	expectRefusal(cfgPath, "another pgferry run")
 	unlock()
 
+	// A run that cannot drop the ledger stops there and can be resumed.
+	exec("CREATE VIEW {{schema}}.blocker AS SELECT * FROM " + ledger.ident())
+	expectError(cfgPath, "drop resume ledger")
+	exec("DROP VIEW {{schema}}.blocker")
+
 	runMigrationFromConfig(t, cfgPath)
 
 	if got, want := scalar(events), "1:one,2:two,3:three,4:four,5:five,6:seeded,7:seven"; got != want {

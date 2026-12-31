@@ -488,7 +488,7 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 				} else {
 					log.Printf("migrating data with %d workers...", cfg.Workers)
 				}
-				err := migrateData(ctx, migrateDataConfig{
+				return migrateData(ctx, migrateDataConfig{
 					Src:                 src,
 					SrcDSN:              cfg.Source.DSN,
 					Pool:                pgPool,
@@ -504,12 +504,6 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 					ResumeCompatibility: resumeCompatibility,
 					Ledger:              ledger,
 				})
-				if err == nil && ledger != nil {
-					if dropErr := ledger.drop(ctx, pgPool); dropErr != nil {
-						log.Printf("WARN: failed to drop resume ledger %s: %v", ledger.ident(), dropErr)
-					}
-				}
-				return err
 			},
 			func() error {
 				return loadAndExecSQLFiles(ctx, pgPool, cfg, cfg.Hooks.AfterData, "after_data")

@@ -50,6 +50,19 @@ func (cfg migrateDataConfig) recorder(table Table, chunk *Chunk) copyRecorder {
 	}
 }
 
+// finishLedger drops the ledger once everything is loaded. Only one run can drop
+// it, so only one goes on to the later stages. It happens before the checkpoint
+// is deleted, so a failed drop can be resumed.
+func (cfg migrateDataConfig) finishLedger(ctx context.Context) error {
+	if cfg.Ledger == nil {
+		return nil
+	}
+	if err := cfg.Ledger.drop(ctx, cfg.Pool); err != nil {
+		return fmt.Errorf("drop resume ledger %s: %w", cfg.Ledger.ident(), err)
+	}
+	return nil
+}
+
 // migrateData streams data from the source to PostgreSQL for all tables using parallel workers.
 func migrateData(ctx context.Context, cfg migrateDataConfig) error {
 	switch cfg.SourceSnapshotMode {
@@ -124,6 +137,10 @@ func migrateDataParallel(ctx context.Context, cfg migrateDataConfig) error {
 		if flushErr := mgr.Flush(); flushErr != nil {
 			log.Printf("WARN: failed to save checkpoint: %v", flushErr)
 		}
+		return err
+	}
+
+	if err := cfg.finishLedger(ctx); err != nil {
 		return err
 	}
 
@@ -495,6 +512,9 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit source transaction: %w", err)
+	}
+	if err := cfg.finishLedger(ctx); err != nil {
+		return err
 	}
 
 	success = true
