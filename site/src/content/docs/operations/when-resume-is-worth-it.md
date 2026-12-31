@@ -33,6 +33,8 @@ If you use table or column filters, treat `table_filter_mode`, `include_tables`,
 
 Resume covers the **data load**. pgferry writes the checkpoint as soon as it has created the tables, and deletes it once the load succeeds.
 
+In a full migration pgferry also keeps a ledger table, `pgferry_resume_<id>`, in the target schema. Every chunk and table is recorded there in the same transaction that loads it, so a crash cannot duplicate or lose rows, even when `pgferry_checkpoint.json` lags behind. The table is dropped once the load succeeds.
+
 | The run stopped... | What to do |
 | --- | --- |
 | while creating the schema and tables | there is no checkpoint yet. Drop the schema that run created and run again |
@@ -42,23 +44,25 @@ Resume covers the **data load**. pgferry writes the checkpoint as soon as it has
 On a resumed full migration pgferry:
 
 - keeps the schema and tables of the interrupted run instead of creating them
-- skips the tables and chunks the checkpoint records, and first deletes any rows that were committed for the remaining chunks but not recorded, so a crash does not duplicate them
+- skips the tables and chunks the ledger records, and copies the rest without deleting anything, so rows your `before_data` hooks added stay
 - does not run `before_data` hooks again if they completed. If the run failed inside them, every `before_data` file runs again from the start, so write those statements to tolerate that
 - then validates and runs the post-load steps as usual
 
 Hook files are part of the checkpoint: after editing one, you have to start over.
 
-pgferry only continues into a schema that the checkpointed run created. While the load is in progress it marks that schema with a `pgferry resume ...` comment, and removes the comment when the load succeeds. Without a checkpoint, with an incompatible one, or against a target whose schema does not carry the mark, an existing schema is left untouched and the run fails. Only one run with `resume = true` can load into a schema at a time.
+pgferry only continues into a schema that the checkpointed run created, which it recognizes by that run's ledger table. Without a checkpoint, with an incompatible one, or against a target without the ledger, an existing schema is left untouched and the run fails. Only one run with `resume = true` can load into a schema at a time.
 
 To start over on purpose, delete `pgferry_checkpoint.json` and drop the schema that pgferry created.
 
-In `data_only`, pgferry resumes into your existing tables: it deletes no rows, and `before_data` hooks run on every attempt.
+In `data_only`, pgferry resumes into your existing tables. There is no ledger, only the checkpoint file, and `before_data` hooks run on every attempt.
 
 ## Tables without a primary key
 
-A table with no single-column integer primary key is copied in one pass rather than in chunks, and that `COPY` commits before the checkpoint can record it. If the machine dies in that window, the rows are in the target but the checkpoint does not know — and with no primary key, nothing would reject the duplicates a second copy would create.
+A table with no single-column integer primary key is copied in one pass rather than in chunks. In a full migration the ledger records that copy together with its rows, so a resume knows whether to repeat it.
 
-pgferry writes a durable marker before starting such a copy. A resume that finds the marker refuses to continue, because it cannot tell whether zero rows or every row was committed. Start over: delete the checkpoint and drop the schema pgferry created (in `data_only`, empty the target table instead).
+In `data_only` there is no ledger: the `COPY` commits before the checkpoint can record it. If the machine dies in that window, the rows are in the target but the checkpoint does not know — and with no primary key, nothing would reject the duplicates a second copy would create.
+
+pgferry writes a durable marker before starting such a copy. A `data_only` resume that finds the marker refuses to continue, because it cannot tell whether zero rows or every row was committed. Delete the checkpoint, empty the target table, and rerun.
 
 A clean interrupt (`Ctrl+C`, or a failed run) clears the marker, since an unfinished `COPY` is rolled back. Only a hard crash leaves it set.
 

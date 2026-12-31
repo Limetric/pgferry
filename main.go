@@ -402,15 +402,15 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 	resumableFull := cfg.Resume && !cfg.DataOnly
 	checkpointFile := checkpointPath(cfg.configDir)
 	var interrupted *CheckpointState
+	var ledger *resumeLedger
 	if resumableFull {
 		stage = "schema"
-		lockedCtx, unlock, err := lockResumeTarget(ctx, pgPool, cfg.Schema)
+		unlock, err := lockResumeTarget(ctx, pgPool, cfg.Schema)
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		ctx = lockedCtx
-		interrupted, err = loadInterruptedRun(ctx, pgPool, checkpointFile, cfg.Schema, resumeCompatibility)
+		interrupted, ledger, err = loadInterruptedRun(ctx, pgPool, checkpointFile, cfg.Schema, resumeCompatibility)
 		if err != nil {
 			return err
 		}
@@ -439,7 +439,8 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 			return fmt.Errorf("create tables: %w", err)
 		}
 		if resumableFull {
-			if err := startResumableRun(ctx, pgPool, checkpointFile, cfg.Schema, resumeCompatibility); err != nil {
+			ledger, err = startResumableRun(ctx, pgPool, checkpointFile, cfg.Schema, resumeCompatibility)
+			if err != nil {
 				return err
 			}
 		}
@@ -488,24 +489,24 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 					log.Printf("migrating data with %d workers...", cfg.Workers)
 				}
 				err := migrateData(ctx, migrateDataConfig{
-					Src:                   src,
-					SrcDSN:                cfg.Source.DSN,
-					Pool:                  pgPool,
-					Schema:                schema,
-					PGSchema:              cfg.Schema,
-					Workers:               cfg.Workers,
-					TypeMap:               typeMap,
-					SourceSnapshotMode:    cfg.SourceSnapshotMode,
-					ChunkSize:             cfg.ChunkSize,
-					Resume:                cfg.Resume,
-					ConfigDir:             cfg.configDir,
-					LogLevel:              opts.LogLevel,
-					ResumeCompatibility:   resumeCompatibility,
-					DiscardUnrecordedRows: interrupted != nil,
+					Src:                 src,
+					SrcDSN:              cfg.Source.DSN,
+					Pool:                pgPool,
+					Schema:              schema,
+					PGSchema:            cfg.Schema,
+					Workers:             cfg.Workers,
+					TypeMap:             typeMap,
+					SourceSnapshotMode:  cfg.SourceSnapshotMode,
+					ChunkSize:           cfg.ChunkSize,
+					Resume:              cfg.Resume,
+					ConfigDir:           cfg.configDir,
+					LogLevel:            opts.LogLevel,
+					ResumeCompatibility: resumeCompatibility,
+					Ledger:              ledger,
 				})
-				if err == nil && resumableFull {
-					if clearErr := clearSchemaMarker(ctx, pgPool, cfg.Schema); clearErr != nil {
-						log.Printf("WARN: failed to remove the resume marker from schema %q: %v", cfg.Schema, clearErr)
+				if err == nil && ledger != nil {
+					if dropErr := ledger.drop(ctx, pgPool); dropErr != nil {
+						log.Printf("WARN: failed to drop resume ledger %s: %v", ledger.ident(), dropErr)
 					}
 				}
 				return err

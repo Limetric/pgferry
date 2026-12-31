@@ -24,8 +24,8 @@ type CheckpointState struct {
 	StartedAt     time.Time                   `json:"started_at"`
 	Compatibility *checkpointCompatibility    `json:"compatibility,omitempty"`
 	Tables        map[string]*TableCheckpoint `json:"tables"`
-	// SchemaMarker ties a full migration's checkpoint to the target schema the
-	// run created, and BeforeDataDone records that its before_data hooks ran.
+	// SchemaMarker names a full migration's resume ledger in the target, which ties
+	// the checkpoint to the schema the run created, and BeforeDataDone records that its before_data hooks ran.
 	// Both are unused by data_only.
 	SchemaMarker   string `json:"schema_marker,omitempty"`
 	BeforeDataDone bool   `json:"before_data_done,omitempty"`
@@ -290,6 +290,10 @@ type checkpointManager interface {
 	// key range moved. Chunk ordinals are only meaningful relative to the key range
 	// they were planned over, so a moved range silently redefines them.
 	PrepareTablePlan(tableName string, min, max int64, chunks []Chunk) error
+	// CheckEmptyTable fails the resume when a chunked table holds no rows now but
+	// was planned over a key range before: there is no plan to compare that with,
+	// and whatever was copied then would stay in the target.
+	CheckEmptyTable(tableName string) error
 	// BeginFullTable durably marks a full-table copy as started, and refuses the
 	// resume if a previous run crashed while copying this table.
 	BeginFullTable(tableName string) error
@@ -324,6 +328,7 @@ func (n *noopCheckpointManager) Cleanup() error                        { return 
 func (n *noopCheckpointManager) PrepareTablePlan(string, int64, int64, []Chunk) error { return nil }
 func (n *noopCheckpointManager) BeginFullTable(string) error                          { return nil }
 func (n *noopCheckpointManager) ClearInFlight()                                       {}
+func (n *noopCheckpointManager) CheckEmptyTable(string) error                         { return nil }
 
 const (
 	// checkpointFlushCount is the number of completed items before a flush is triggered.
@@ -485,6 +490,17 @@ func (m *persistentCheckpointManager) PrepareTablePlan(tableName string, min, ma
 	return nil
 }
 
+func (m *persistentCheckpointManager) CheckEmptyTable(tableName string) error {
+	recorded, ok := m.loadedKeyRanges[tableName]
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf(
+		"table %s: the source table is empty now but held keys %d..%d when the checkpoint was written; "+
+			"delete %s and rerun the migration, or resume against an unchanged source",
+		tableName, recorded.Min, recorded.Max, m.path)
+}
+
 // BeginFullTable durably records that a full-table copy is starting.
 //
 // The COPY commits in PostgreSQL before the checkpoint records it. If the process
@@ -501,8 +517,7 @@ func (m *persistentCheckpointManager) BeginFullTable(tableName string) error {
 		return fmt.Errorf(
 			"table %s: a previous run was interrupted while copying this table and did not record the outcome, "+
 				"so it may hold a partial or complete copy already; resuming could duplicate every row in it. "+
-				"Delete %s and rerun the migration after dropping the target schema this migration created "+
-				"(data_only: after emptying the target table)",
+				"Delete %s, empty the target table, and rerun the migration",
 			tableName, m.path)
 	}
 

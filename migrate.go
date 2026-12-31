@@ -31,11 +31,23 @@ type migrateDataConfig struct {
 	// ResumeCompatibility is used only when Resume=true to validate that an
 	// existing checkpoint still matches the current migration shape.
 	ResumeCompatibility checkpointCompatibility
-	// DiscardUnrecordedRows is set when continuing a full migration into tables an
-	// interrupted run created: rows it committed without recording are deleted
-	// before their chunk is copied again. Never set it for data_only, whose target
-	// tables pgferry does not own.
-	DiscardUnrecordedRows bool
+	// Ledger records each COPY in its own transaction. It is set for a resumable
+	// full migration and nil otherwise.
+	Ledger *resumeLedger
+}
+
+// copyRecorder runs in a COPY's transaction once the rows are in.
+type copyRecorder func(ctx context.Context, tx statementExecutor, rows int64) error
+
+// recorder returns how to record the copy of a chunk, or with a nil chunk of a
+// whole table, or nil when there is no ledger.
+func (cfg migrateDataConfig) recorder(table Table, chunk *Chunk) copyRecorder {
+	if cfg.Ledger == nil {
+		return nil
+	}
+	return func(ctx context.Context, tx statementExecutor, rows int64) error {
+		return cfg.Ledger.record(ctx, tx, table.SourceName, chunk, rows)
+	}
 }
 
 // migrateData streams data from the source to PostgreSQL for all tables using parallel workers.
@@ -78,11 +90,6 @@ func migrateDataParallel(ctx context.Context, cfg migrateDataConfig) error {
 	if err := mgr.Flush(); err != nil {
 		return fmt.Errorf("save checkpoint: %w", err)
 	}
-	if cfg.DiscardUnrecordedRows {
-		if err := discardPendingRows(ctx, cfg, workItems); err != nil {
-			return err
-		}
-	}
 	progress := newMigrationProgressLogger(cfg.LogLevel, workItems)
 	if err := runParallelMigrationWorkers(
 		ctx,
@@ -100,10 +107,10 @@ func migrateDataParallel(ctx context.Context, cfg migrateDataConfig) error {
 				if err := mgr.BeginFullTable(item.Table.SourceName); err != nil {
 					return 0, err
 				}
-				return migrateTableFromSourceFull(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, item.PGCopyColumns, cfg.LogLevel)
+				return migrateTableFromSourceFull(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, item.PGCopyColumns, cfg.LogLevel, cfg.recorder(item.Table, nil))
 			}
 			progress.StartChunkedTable(item.Table.SourceName)
-			count, err := migrateChunkFromSource(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, *item.ChunkKey, item.Chunk, item.ColumnSelectList, item.PGCopyColumns, cfg.LogLevel)
+			count, err := migrateChunkFromSource(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, *item.ChunkKey, item.Chunk, item.ColumnSelectList, item.PGCopyColumns, cfg.LogLevel, cfg.recorder(item.Table, &item.Chunk))
 			if err != nil {
 				return 0, err
 			}
@@ -137,25 +144,6 @@ type migrationWorkItem struct {
 	PGCopyColumns    []string // PG column names for COPY; same order as table.Columns
 }
 
-// discardPendingRows runs discardChunkRows once per chunked table in workItems.
-func discardPendingRows(ctx context.Context, cfg migrateDataConfig, workItems []migrationWorkItem) error {
-	for start := 0; start < len(workItems); {
-		first := workItems[start]
-		var chunks []Chunk
-		end := start
-		for ; end < len(workItems) && workItems[end].Table.SourceName == first.Table.SourceName; end++ {
-			chunks = append(chunks, workItems[end].Chunk)
-		}
-		if first.ChunkKey != nil {
-			if err := discardChunkRows(ctx, cfg.Pool, cfg.Src, cfg.TypeMap, cfg.PGSchema, first.Table, *first.ChunkKey, chunks); err != nil {
-				return err
-			}
-		}
-		start = end
-	}
-	return nil
-}
-
 type migrationWorkerSource interface {
 	dbQuerier
 	Close() error
@@ -179,6 +167,8 @@ func buildParallelMigrationWorkItems(plans []ChunkPlan, mgr checkpointManager) (
 			if err := mgr.PrepareTablePlan(plan.Table.SourceName, plan.KeyMin, plan.KeyMax, plan.Chunks); err != nil {
 				return nil, err
 			}
+		} else if err := mgr.CheckEmptyTable(plan.Table.SourceName); err != nil {
+			return nil, err
 		}
 
 		for _, chunk := range plan.Chunks {
@@ -448,7 +438,7 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 			if err := mgr.BeginFullTable(t.SourceName); err != nil {
 				return err
 			}
-			count, copyErr := migrateTableFromSourceFull(ctx, cfg.Src, tx, cfg.Pool, t, cfg.PGSchema, cfg.TypeMap, tablePGCopyColumns(t), cfg.LogLevel)
+			count, copyErr := migrateTableFromSourceFull(ctx, cfg.Src, tx, cfg.Pool, t, cfg.PGSchema, cfg.TypeMap, tablePGCopyColumns(t), cfg.LogLevel, cfg.recorder(t, nil))
 			if copyErr != nil {
 				return fmt.Errorf("table %s: %w", t.SourceName, copyErr)
 			}
@@ -462,6 +452,9 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 			return mmErr
 		}
 		if !hasRows {
+			if err := mgr.CheckEmptyTable(t.SourceName); err != nil {
+				return err
+			}
 			log.Printf("  [%s] empty table, skipping", t.SourceName)
 			mgr.RecordFullTable(t.SourceName, 0)
 			continue
@@ -480,11 +473,6 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 		if err := mgr.Flush(); err != nil {
 			return fmt.Errorf("save checkpoint: %w", err)
 		}
-		if cfg.DiscardUnrecordedRows {
-			if err := discardChunkRows(ctx, cfg.Pool, cfg.Src, cfg.TypeMap, cfg.PGSchema, t, *key, chunksToCopy); err != nil {
-				return err
-			}
-		}
 		if isVerboseMigrateLogLevel(cfg.LogLevel) {
 			log.Printf("  [%s] %d chunks (key=%s, range=%d..%d)", t.SourceName, len(chunks), key.SourceColumn, min, max)
 		}
@@ -493,7 +481,7 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 		}
 		var copied int64
 		for _, chunk := range chunksToCopy {
-			count, copyErr := migrateChunkFromSource(ctx, cfg.Src, tx, cfg.Pool, t, cfg.PGSchema, cfg.TypeMap, *key, chunk, colSelectList, pgCols, cfg.LogLevel)
+			count, copyErr := migrateChunkFromSource(ctx, cfg.Src, tx, cfg.Pool, t, cfg.PGSchema, cfg.TypeMap, *key, chunk, colSelectList, pgCols, cfg.LogLevel, cfg.recorder(t, &chunk))
 			if copyErr != nil {
 				return fmt.Errorf("table %s chunk %d: %w", t.SourceName, chunk.Index, copyErr)
 			}
@@ -561,13 +549,13 @@ type dbQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func migrateTableFromSourceFull(ctx context.Context, src SourceDB, source dbQuerier, pool *pgxpool.Pool, table Table, pgSchema string, typeMap TypeMappingConfig, pgCopyColumns []string, logLevel string) (int64, error) {
+func migrateTableFromSourceFull(ctx context.Context, src SourceDB, source dbQuerier, pool *pgxpool.Pool, table Table, pgSchema string, typeMap TypeMappingConfig, pgCopyColumns []string, logLevel string, record copyRecorder) (int64, error) {
 	if shouldLogTableRowCopy(logLevel) {
 		log.Printf("  [%s] starting row copy", table.SourceName)
 	}
 
 	query := buildSourceSelectQuery(src, table, typeMap)
-	count, err := copyFromSource(ctx, source, pool, table, pgSchema, typeMap, src, query, pgCopyColumns, logLevel)
+	count, err := copyFromSource(ctx, source, pool, table, pgSchema, typeMap, src, query, pgCopyColumns, logLevel, record)
 	if err != nil {
 		return 0, err
 	}
@@ -579,11 +567,11 @@ func migrateTableFromSourceFull(ctx context.Context, src SourceDB, source dbQuer
 }
 
 // migrateChunkFromSource copies a single chunk using an existing source querier.
-func migrateChunkFromSource(ctx context.Context, src SourceDB, source dbQuerier, pool *pgxpool.Pool, table Table, pgSchema string, typeMap TypeMappingConfig, key ChunkKey, chunk Chunk, columnSelectList string, pgCopyColumns []string, logLevel string) (int64, error) {
+func migrateChunkFromSource(ctx context.Context, src SourceDB, source dbQuerier, pool *pgxpool.Pool, table Table, pgSchema string, typeMap TypeMappingConfig, key ChunkKey, chunk Chunk, columnSelectList string, pgCopyColumns []string, logLevel string, record copyRecorder) (int64, error) {
 	logChunkProgress(logLevel, table.SourceName, chunk.Index, "starting", 0)
 
 	query := buildChunkedSelectQuery(src, table, key, chunk, columnSelectList)
-	count, err := copyFromSource(ctx, source, pool, table, pgSchema, typeMap, src, query, pgCopyColumns, logLevel)
+	count, err := copyFromSource(ctx, source, pool, table, pgSchema, typeMap, src, query, pgCopyColumns, logLevel, record)
 	if err != nil {
 		return 0, err
 	}
@@ -698,7 +686,7 @@ func tablePGCopyColumns(table Table) []string {
 }
 
 // copyFromSource runs a SELECT query on the source and streams results into PG via COPY.
-func copyFromSource(ctx context.Context, source dbQuerier, pool *pgxpool.Pool, table Table, pgSchema string, typeMap TypeMappingConfig, src SourceDB, query string, pgColumns []string, logLevel string) (int64, error) {
+func copyFromSource(ctx context.Context, source dbQuerier, pool *pgxpool.Pool, table Table, pgSchema string, typeMap TypeMappingConfig, src SourceDB, query string, pgColumns []string, logLevel string, record copyRecorder) (int64, error) {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("acquire pg conn: %w", err)
@@ -713,14 +701,29 @@ func copyFromSource(ctx context.Context, source dbQuerier, pool *pgxpool.Pool, t
 
 	rs := newRowSource(rows, table, src, typeMap, logLevel)
 
-	count, err := conn.Conn().CopyFrom(
-		ctx,
-		pgx.Identifier{pgSchema, table.PGName},
-		pgColumns,
-		rs,
-	)
+	target := pgx.Identifier{pgSchema, table.PGName}
+	if record == nil {
+		count, err := conn.Conn().CopyFrom(ctx, target, pgColumns, rs)
+		if err != nil {
+			return 0, fmt.Errorf("copy: %w", err)
+		}
+		return count, nil
+	}
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin copy: %w", err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	count, err := tx.CopyFrom(ctx, target, pgColumns, rs)
 	if err != nil {
 		return 0, fmt.Errorf("copy: %w", err)
+	}
+	if err := record(ctx, tx, count); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit copy: %w", err)
 	}
 	return count, nil
 }
