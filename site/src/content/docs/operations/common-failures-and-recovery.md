@@ -21,7 +21,7 @@ description: Recover from common pgferry failures — unsupported types, FK erro
 
 Press `Ctrl+C` (or send `SIGTERM`) to stop a migration cleanly. pgferry cancels its workers, saves the checkpoint, and exits. With `resume = true`, a run stopped during the data load picks up from the completed chunks instead of redoing them. [What resume covers](/operations/when-resume-is-worth-it/#what-resume-covers) lists what it cannot continue.
 
-Press `Ctrl+C` a second time to abort immediately. That skips the checkpoint save. A full migration loses nothing, because the target records what was committed; in `data_only`, progress since the last save is lost and the resumed run repeats it.
+Press `Ctrl+C` a second time to abort immediately. That skips the checkpoint save. A full migration loses nothing, because the target records what was committed; in `data_only`, progress since the last save is lost, and the next run refuses any table that was still being copied, because it cannot tell which rows arrived. The same applies when the process is killed or the machine goes down. Return all target tables of the migration to their state before it (usually empty), delete the checkpoint file, and run again.
 
 ## Transient connection failures
 

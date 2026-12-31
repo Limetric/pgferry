@@ -299,6 +299,9 @@ type checkpointManager interface {
 	// BeginFullTable durably marks a full-table copy as started, and refuses the
 	// resume if a previous run crashed while copying this table.
 	BeginFullTable(tableName string) error
+	// BeginChunkedTable durably marks a chunked table before one of its chunks is
+	// copied. The mark is cleared once every chunk of the plan is recorded.
+	BeginChunkedTable(tableName string) error
 	// MarkUncertain keeps a table marked because a commit into it may or may not
 	// have taken effect, so that a resume refuses it.
 	MarkUncertain(tableName string)
@@ -332,6 +335,7 @@ func (n *noopCheckpointManager) Cleanup() error                        { return 
 
 func (n *noopCheckpointManager) PrepareTablePlan(string, int64, int64, []Chunk) error { return nil }
 func (n *noopCheckpointManager) BeginFullTable(string) error                          { return nil }
+func (n *noopCheckpointManager) BeginChunkedTable(string) error                       { return nil }
 func (n *noopCheckpointManager) ClearInFlight()                                       {}
 func (n *noopCheckpointManager) CheckEmptyTable(string) error                         { return nil }
 func (n *noopCheckpointManager) MarkUncertain(string)                                 {}
@@ -365,6 +369,10 @@ type persistentCheckpointManager struct {
 	// on a clean exit: a marker inherited from a previous crashed run must survive,
 	// or the next resume would re-copy an ambiguous table and duplicate it.
 	ownInFlight map[string]bool
+	// durableMarks names chunked tables whose marker is known to be on disk, and
+	// unrecordedChunks counts the chunks of each plan still to be recorded.
+	durableMarks     map[string]bool
+	unrecordedChunks map[string]int
 
 	// writeMu serializes actual checkpoint writes, so a caller that needs durability
 	// can wait for its own write instead of being skipped by an in-progress flush.
@@ -390,14 +398,16 @@ func newPersistentCheckpointManager(path string, compat *checkpointCompatibility
 	}
 
 	m := &persistentCheckpointManager{
-		state:           state,
-		path:            path,
-		lastFlush:       time.Now(),
-		skipTables:      make(map[string]bool),
-		skipChunks:      make(map[string]map[int]ChunkResult),
-		loadedKeyRanges: make(map[string]CheckpointKeyRange),
-		loadedInFlight:  make(map[string]bool),
-		ownInFlight:     make(map[string]bool),
+		state:            state,
+		path:             path,
+		lastFlush:        time.Now(),
+		skipTables:       make(map[string]bool),
+		skipChunks:       make(map[string]map[int]ChunkResult),
+		loadedKeyRanges:  make(map[string]CheckpointKeyRange),
+		loadedInFlight:   make(map[string]bool),
+		ownInFlight:      make(map[string]bool),
+		durableMarks:     make(map[string]bool),
+		unrecordedChunks: make(map[string]int),
 	}
 
 	if loaded != nil {
@@ -492,7 +502,15 @@ func (m *persistentCheckpointManager) PrepareTablePlan(tableName string, min, ma
 		}
 	}
 
+	unrecorded := 0
+	for _, chunk := range chunks {
+		if !m.IsChunkCompleted(tableName, chunk) {
+			unrecorded++
+		}
+	}
+
 	m.mu.Lock()
+	m.unrecordedChunks[tableName] = unrecorded
 	m.state.recordPlan(tableName, min, max, len(chunks))
 	m.dirty = true
 	m.mu.Unlock()
@@ -538,6 +556,38 @@ func (m *persistentCheckpointManager) BeginFullTable(tableName string) error {
 	return m.flushNow()
 }
 
+// BeginChunkedTable marks the table and returns once the marker is on disk. A
+// chunk's COPY commits before the checkpoint records it, in batches, so a hard
+// stop can leave committed chunks unrecorded. The marker makes the next run
+// refuse the table instead of copying them again.
+//
+// Workers call this before every chunk, concurrently: each one that does not yet
+// know the marker to be durable writes it itself.
+func (m *persistentCheckpointManager) BeginChunkedTable(tableName string) error {
+	if m.loadedInFlight[tableName] {
+		return m.unknownOutcomeError(tableName)
+	}
+
+	m.mu.Lock()
+	if m.durableMarks[tableName] {
+		m.mu.Unlock()
+		return nil
+	}
+	m.state.beginFullTable(tableName)
+	m.ownInFlight[tableName] = true
+	m.dirty = true
+	m.mu.Unlock()
+
+	if err := m.flushNow(); err != nil {
+		return fmt.Errorf("save checkpoint: %w", err)
+	}
+
+	m.mu.Lock()
+	m.durableMarks[tableName] = true
+	m.mu.Unlock()
+	return nil
+}
+
 func (m *persistentCheckpointManager) unknownOutcomeError(tableName string) error {
 	return fmt.Errorf(
 		"table %s: a previous run stopped while copying this table without learning the outcome, "+
@@ -578,6 +628,7 @@ func (m *persistentCheckpointManager) ClearInFlight() {
 		m.state.clearInFlightTable(name)
 	}
 	m.ownInFlight = make(map[string]bool)
+	m.durableMarks = make(map[string]bool)
 	m.dirty = true
 }
 
@@ -601,13 +652,30 @@ func (m *persistentCheckpointManager) RecordChunk(tableName string, chunk Chunk,
 	m.state.recordChunk(tableName, chunk, rowsCopied, chunkCount)
 	m.dirty = true
 	m.unflushed++
+	// The marker goes in the same change as the last chunk record, so that no
+	// written checkpoint has one without the other.
+	completed := false
+	if m.unrecordedChunks[tableName] > 0 {
+		m.unrecordedChunks[tableName]--
+		if m.unrecordedChunks[tableName] == 0 && m.ownInFlight[tableName] {
+			m.state.clearInFlightTable(tableName)
+			delete(m.ownInFlight, tableName)
+			completed = true
+		}
+	}
 	shouldFlush := m.shouldFlush()
 	m.mu.Unlock()
 
-	if shouldFlush {
-		if err := m.Flush(); err != nil {
-			log.Printf("WARN: failed to save checkpoint: %v", err)
-		}
+	// A finished table is saved at once: a hard stop must not leave it refused.
+	var err error
+	switch {
+	case completed:
+		err = m.flushNow()
+	case shouldFlush:
+		err = m.Flush()
+	}
+	if err != nil {
+		log.Printf("WARN: failed to save checkpoint: %v", err)
 	}
 }
 

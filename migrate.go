@@ -50,6 +50,15 @@ func (cfg migrateDataConfig) recorder(table Table, chunk *Chunk) copyRecorder {
 	}
 }
 
+// beginChunkedTable marks a chunked table before a chunk of it is copied. With a
+// ledger the target records each chunk, so there is nothing to mark.
+func (cfg migrateDataConfig) beginChunkedTable(mgr checkpointManager, table Table) error {
+	if cfg.Ledger != nil {
+		return nil
+	}
+	return mgr.BeginChunkedTable(table.SourceName)
+}
+
 // finishLedger drops the ledger once everything is loaded. Only one run can drop
 // it, so only one goes on to the later stages. It happens before the checkpoint
 // is deleted, so a failed drop can be resumed.
@@ -123,6 +132,9 @@ func migrateDataParallel(ctx context.Context, cfg migrateDataConfig) error {
 				count, err := migrateTableFromSourceFull(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, item.PGCopyColumns, cfg.LogLevel, cfg.recorder(item.Table, nil))
 				noteUncertainCommit(mgr, item.Table.SourceName, err)
 				return count, err
+			}
+			if err := cfg.beginChunkedTable(mgr, item.Table); err != nil {
+				return 0, err
 			}
 			progress.StartChunkedTable(item.Table.SourceName)
 			count, err := migrateChunkFromSource(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, *item.ChunkKey, item.Chunk, item.ColumnSelectList, item.PGCopyColumns, cfg.LogLevel, cfg.recorder(item.Table, &item.Chunk))
@@ -499,6 +511,9 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 		}
 		if isTableMigrateLogLevel(cfg.LogLevel) {
 			log.Printf("  [%s] starting row copy", t.SourceName)
+		}
+		if err := cfg.beginChunkedTable(mgr, t); err != nil {
+			return err
 		}
 		var copied int64
 		for _, chunk := range chunksToCopy {
