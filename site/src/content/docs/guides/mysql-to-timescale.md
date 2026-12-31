@@ -91,7 +91,7 @@ Check these before running it:
 - A foreign key that references the table blocks dropping its primary key. TimescaleDB also limits foreign keys involving hypertables, so read [its constraint rules](https://www.tigerdata.com/docs/reference/timescaledb/hypertables/create_hypertable) for related tables.
 - `migrate_data => true` rewrites the loaded rows into chunks while holding a lock. It takes time and temporary disk space on large tables, so rehearse it.
 
-If the hook fails, the data is already loaded, and running `pgferry migrate` again stops because the schema exists. Statements that ran before the failure stay applied. Fix the cause and finish the conversion with `psql` (replacing `{{schema}}` yourself), or drop the schema and migrate again.
+If the hook fails, the data is already loaded, and running `pgferry migrate` again stops because the schema exists. Statements that ran before the failure stay applied. Fix the cause and finish the conversion with `psql` (replacing `{{schema}}` yourself), or drop the schema that run created and migrate again.
 
 ### Disk growth during a fast load
 
@@ -103,11 +103,12 @@ Tiger Cloud grows the disk for you, but a Standard service can only be resized o
 2. Generate a config with `pgferry wizard` or start from the snippet above, then export both DSNs.
 3. Run `pgferry plan migration.toml` and resolve every warning.
 4. Decide which tables become hypertables, and on which column; write the hook.
-5. Run `pgferry migrate migration.toml`. If a run stops before finishing, drop the target schema before running it again.
+5. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
 6. Recreate views, routines, and triggers via [hooks](/reference/hooks/).
 
 ## Validation and cutover notes
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Confirm the conversions with `SELECT * FROM timescaledb_information.hypertables;`.
 - Compare your most important time-range queries with `EXPLAIN` before cutover.
@@ -118,7 +119,7 @@ Tiger Cloud grows the disk for you, but a Standard service can only be resized o
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `cannot create a unique index without the column ...` | A key or unique index omits the partitioning column | Add the column to it, or leave the table as a plain table |
-| `terminating connection due to administrator command` | The load outran disk resizing | Wait, drop the target schema, and run again; ask support to pre-allocate storage |
+| `terminating connection due to administrator command` | The load outran disk resizing | Wait, drop the schema the failed run created, and run again; ask support to pre-allocate storage |
 | Writes rejected on a Free service | 1 GiB limit reached | Convert the service to Standard |
 | Connection refused or times out | Host missing from the IP allow list | Add your address to the attached list |
 

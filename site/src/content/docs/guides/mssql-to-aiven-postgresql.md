@@ -72,11 +72,12 @@ On SQL Server, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation, w
 2. Check the IP filter, and confirm your migration host can reach SQL Server too.
 3. Generate a config with `pgferry wizard` or start from the snippet above, then export both DSNs.
 4. Run `pgferry plan migration.toml` and resolve every warning.
-5. Run `pgferry migrate migration.toml`. If a run stops before finishing, drop the target schema before running it again.
+5. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
 6. Recreate views, routines, triggers, and sequence defaults via [hooks](/reference/hooks/).
 
 ## Validation and cutover notes
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Verify computed columns and sequence-backed columns on the target; they need manual follow-up.
 - Walk the [cutover checklist](/operations/cutover-checklist/) and [first production migration checklist](/operations/first-production-migration-checklist/).
@@ -85,7 +86,7 @@ On SQL Server, `source_snapshot_mode = "single_tx"` uses `SNAPSHOT` isolation, w
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `cannot execute ... in a read-only transaction` | Aiven disk nearly full | Move to a larger plan or add storage, drop the target schema, and run again |
+| `cannot execute ... in a read-only transaction` | Aiven disk nearly full | Move to a larger plan or add storage, drop the schema the failed run created, and run again |
 | Connection times out from your host | Address blocked by the IP filter | Add it to the service's allowed addresses |
 | Certificate signed by unknown authority | `verify-ca` / `verify-full` without the project CA | Set `sslrootcert` to the downloaded `ca.pem` |
 | `single_tx` fails at the start | Snapshot isolation is off and the login cannot enable it | Enable `ALLOW_SNAPSHOT_ISOLATION` on the source (see [MSSQL guide](/guides/mssql/)) |

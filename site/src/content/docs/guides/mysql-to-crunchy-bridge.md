@@ -75,7 +75,7 @@ Crunchy Bridge resizes a filling disk automatically, once usage passes 90% (or 8
 
 ### Failover and maintenance
 
-A failover or instance resize drops open connections. Avoid scheduling one during the migration. If it interrupts a run, drop the target schema and start again.
+A failover or instance resize drops open connections. Avoid scheduling one during the migration. If it interrupts a run, drop the schema that run created and start again.
 
 ## Step-by-step migration flow
 
@@ -83,11 +83,12 @@ A failover or instance resize drops open connections. Avoid scheduling one durin
 2. Check the firewall rules if you have changed them.
 3. Generate a config with `pgferry wizard` or start from the snippet above, then export both DSNs.
 4. Run `pgferry plan migration.toml`, resolve every warning, and create required extensions as `postgres`.
-5. Run `pgferry migrate migration.toml`. If a run stops before finishing, drop the target schema before running it again.
+5. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
 6. Recreate views, routines, and triggers via [hooks](/reference/hooks/).
 
 ## Validation and cutover notes
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Connect as the application's own role and read and write a test row before cutover.
 - After cutover the application can use port `5431` once you have enabled PgBouncer and tested it in transaction mode.
@@ -98,7 +99,7 @@ A failover or instance resize drops open connections. Avoid scheduling one durin
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `permission denied for database` | The role cannot create the schema | Load as `postgres`, then set up application access |
-| Writes fail in a read-only transaction | Disk critically full | Wait for the resize, or resize manually, then drop the target schema and run again |
+| Writes fail in a read-only transaction | Disk critically full | Wait for the resize, or resize manually, then drop the schema the failed run created and run again |
 | Connection times out from your host | Address not covered by a firewall rule | Add it under **Networking** |
 | `postgres` cannot connect on `5431` | PgBouncer refuses superuser roles | Use port `5432` |
 
