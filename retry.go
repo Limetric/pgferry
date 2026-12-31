@@ -66,10 +66,18 @@ func isTransientError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	// The rows may already be there, however transient the cause.
+	var uncertain *uncertainCommitError
+	if errors.As(err, &uncertain) {
+		return false
+	}
 
 	// Connection torn down mid-statement.
 	if errors.Is(err, driver.ErrBadConn) ||
 		errors.Is(err, mysql.ErrInvalidConn) ||
+		// pgx reports only this once a failed command has closed the connection,
+		// as BEGIN on a dropped one does.
+		errors.Is(err, pgconn.ErrConnClosed) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
