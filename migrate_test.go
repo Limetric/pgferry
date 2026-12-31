@@ -318,6 +318,7 @@ type fakeMigrationCheckpointManager struct {
 
 	beginFullTableErr error
 	clearedInFlight   bool
+	begunChunked      []string
 }
 
 func (m *fakeMigrationCheckpointManager) IsTableDone(tableName string) bool {
@@ -345,7 +346,12 @@ func (m *fakeMigrationCheckpointManager) BeginFullTable(tableName string) error 
 	return m.beginFullTableErr
 }
 
-func (m *fakeMigrationCheckpointManager) BeginChunkedTable(string) error { return nil }
+func (m *fakeMigrationCheckpointManager) BeginChunkedTable(tableName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.begunChunked = append(m.begunChunked, tableName)
+	return nil
+}
 
 func (m *fakeMigrationCheckpointManager) ClearInFlight() {
 	m.mu.Lock()
@@ -929,4 +935,23 @@ func findPlanByTable(plans []ChunkPlan, tableName string) ChunkPlan {
 		}
 	}
 	return ChunkPlan{}
+}
+
+func TestOnlyRunsWithoutALedgerMarkChunkedTables(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ledger *resumeLedger
+		want   int
+	}{
+		{name: "data_only", want: 1},
+		{name: "full migration", ledger: newResumeLedger("public", "marker"), want: 0},
+	} {
+		mgr := &fakeMigrationCheckpointManager{}
+		if err := (migrateDataConfig{Ledger: tc.ledger}).beginChunkedTable(mgr, Table{SourceName: "events"}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := len(mgr.begunChunked); got != tc.want {
+			t.Errorf("%s: marked %d tables, want %d", tc.name, got, tc.want)
+		}
+	}
 }

@@ -262,8 +262,9 @@ func runResumeAfterHardStopScenario(t *testing.T, pgDSN, sourceType, sourceDSN, 
 
 	// The child is killed between the first chunk's commit and anything it could
 	// record about it.
-	child := exec.Command(os.Args[0], "-test.run=^TestHardStopMigrationProcess$")
-	proxyDSN, dropped := commitDroppingProxy(t, pgDSN, func() { _ = child.Process.Kill() })
+	started := make(chan *os.Process, 1)
+	killed := make(chan error, 1)
+	proxyDSN, dropped := commitDroppingProxy(t, pgDSN, func() { killed <- (<-started).Kill() })
 	cfgPath := writeIntegrationConfig(t, t.TempDir(), fmt.Sprintf(`
 schema = %q
 data_only = true
@@ -281,10 +282,22 @@ dsn = %q
 [target]
 dsn = %q
 `, pgSchema, snapshotMode, sourceType, sourceDSN, proxyDSN))
+	var output bytes.Buffer
+	child := exec.Command(os.Args[0], "-test.run=^TestHardStopMigrationProcess$")
 	child.Env = append(os.Environ(), hardStopConfigEnv+"="+cfgPath)
-	output, err := child.CombinedOutput()
-	if err == nil || !dropped.Load() {
-		t.Fatalf("child was not stopped (commit seen: %t):\n%s", dropped.Load(), output)
+	child.Stdout, child.Stderr = &output, &output
+	if err := child.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	started <- child.Process
+	err := child.Wait()
+	if !dropped.Load() {
+		t.Fatalf("child never committed a copy (%v):\n%s", err, output.String())
+	}
+	// A killed test binary reports nothing; one that saw the lost connection and
+	// wound down reports a failure.
+	if killErr := <-killed; killErr != nil || err == nil || strings.Contains(output.String(), "--- FAIL") {
+		t.Fatalf("child was not killed (kill: %v, exit: %v):\n%s", killErr, err, output.String())
 	}
 	if got := rows(); got != 2 {
 		t.Fatalf("rows after the hard stop = %d, want 2", got)
