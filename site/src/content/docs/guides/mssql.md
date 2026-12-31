@@ -45,6 +45,8 @@ With the MSSQL side understood, these destination playbooks add the provider con
 - [MSSQL to Railway Postgres](/guides/mssql-to-railway-postgres/)
 - [MSSQL to Render Postgres](/guides/mssql-to-render-postgres/)
 - [MSSQL to PlanetScale Postgres](/guides/mssql-to-planetscale-postgres/)
+- [MSSQL to Aiven for PostgreSQL](/guides/mssql-to-aiven-postgresql/)
+- [MSSQL to Crunchy Bridge](/guides/mssql-to-crunchy-bridge/)
 
 ## Source is Azure SQL Database?
 
