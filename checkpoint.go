@@ -297,6 +297,9 @@ type checkpointManager interface {
 	// BeginFullTable durably marks a full-table copy as started, and refuses the
 	// resume if a previous run crashed while copying this table.
 	BeginFullTable(tableName string) error
+	// MarkUncertain keeps a table marked because a commit into it may or may not
+	// have taken effect, so that a resume refuses it.
+	MarkUncertain(tableName string)
 	// ClearInFlight drops in-flight markers on a clean exit, where any unfinished
 	// COPY rolled back.
 	ClearInFlight()
@@ -329,6 +332,7 @@ func (n *noopCheckpointManager) PrepareTablePlan(string, int64, int64, []Chunk) 
 func (n *noopCheckpointManager) BeginFullTable(string) error                          { return nil }
 func (n *noopCheckpointManager) ClearInFlight()                                       {}
 func (n *noopCheckpointManager) CheckEmptyTable(string) error                         { return nil }
+func (n *noopCheckpointManager) MarkUncertain(string)                                 {}
 
 const (
 	// checkpointFlushCount is the number of completed items before a flush is triggered.
@@ -452,6 +456,9 @@ func (m *persistentCheckpointManager) IsChunkCompleted(tableName string, chunk C
 // longer match the freshly built plan, rather than silently skipping or re-copying
 // rows.
 func (m *persistentCheckpointManager) PrepareTablePlan(tableName string, min, max int64, chunks []Chunk) error {
+	if m.loadedInFlight[tableName] {
+		return m.unknownOutcomeError(tableName)
+	}
 	if recorded, ok := m.loadedKeyRanges[tableName]; ok {
 		if recorded.Min != min || recorded.Max != max {
 			return fmt.Errorf(
@@ -514,11 +521,7 @@ func (m *persistentCheckpointManager) CheckEmptyTable(tableName string) error {
 // that did not complete was rolled back. Only a hard crash leaves it set.
 func (m *persistentCheckpointManager) BeginFullTable(tableName string) error {
 	if m.loadedInFlight[tableName] {
-		return fmt.Errorf(
-			"table %s: a previous run was interrupted while copying this table and did not record the outcome, "+
-				"so it may hold a partial or complete copy already; resuming could duplicate every row in it. "+
-				"Delete %s, empty the target table, and rerun the migration",
-			tableName, m.path)
+		return m.unknownOutcomeError(tableName)
 	}
 
 	m.mu.Lock()
@@ -531,6 +534,24 @@ func (m *persistentCheckpointManager) BeginFullTable(tableName string) error {
 	// marker that is not durable before the COPY starts cannot detect the crash it
 	// exists to detect.
 	return m.flushNow()
+}
+
+func (m *persistentCheckpointManager) unknownOutcomeError(tableName string) error {
+	return fmt.Errorf(
+		"table %s: a previous run stopped while copying this table without learning the outcome, "+
+			"so it may hold some or all of those rows already; resuming could duplicate them. "+
+			"Delete %s, empty the target table, and rerun the migration",
+		tableName, m.path)
+}
+
+// MarkUncertain marks the table like an interrupted copy, and takes it out of
+// this run's own markers so that ClearInFlight leaves it set.
+func (m *persistentCheckpointManager) MarkUncertain(tableName string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state.beginFullTable(tableName)
+	delete(m.ownInFlight, tableName)
+	m.dirty = true
 }
 
 // ClearInFlight drops only the in-flight markers this run set. Any COPY still

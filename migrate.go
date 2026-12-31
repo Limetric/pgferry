@@ -120,10 +120,13 @@ func migrateDataParallel(ctx context.Context, cfg migrateDataConfig) error {
 				if err := mgr.BeginFullTable(item.Table.SourceName); err != nil {
 					return 0, err
 				}
-				return migrateTableFromSourceFull(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, item.PGCopyColumns, cfg.LogLevel, cfg.recorder(item.Table, nil))
+				count, err := migrateTableFromSourceFull(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, item.PGCopyColumns, cfg.LogLevel, cfg.recorder(item.Table, nil))
+				noteUncertainCommit(mgr, item.Table.SourceName, err)
+				return count, err
 			}
 			progress.StartChunkedTable(item.Table.SourceName)
 			count, err := migrateChunkFromSource(ctx, cfg.Src, source, cfg.Pool, item.Table, cfg.PGSchema, cfg.TypeMap, *item.ChunkKey, item.Chunk, item.ColumnSelectList, item.PGCopyColumns, cfg.LogLevel, cfg.recorder(item.Table, &item.Chunk))
+			noteUncertainCommit(mgr, item.Table.SourceName, err)
 			if err != nil {
 				return 0, err
 			}
@@ -457,6 +460,7 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 			}
 			count, copyErr := migrateTableFromSourceFull(ctx, cfg.Src, tx, cfg.Pool, t, cfg.PGSchema, cfg.TypeMap, tablePGCopyColumns(t), cfg.LogLevel, cfg.recorder(t, nil))
 			if copyErr != nil {
+				noteUncertainCommit(mgr, t.SourceName, copyErr)
 				return fmt.Errorf("table %s: %w", t.SourceName, copyErr)
 			}
 			mgr.RecordFullTable(t.SourceName, count)
@@ -500,6 +504,7 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 		for _, chunk := range chunksToCopy {
 			count, copyErr := migrateChunkFromSource(ctx, cfg.Src, tx, cfg.Pool, t, cfg.PGSchema, cfg.TypeMap, *key, chunk, colSelectList, pgCols, cfg.LogLevel, cfg.recorder(t, &chunk))
 			if copyErr != nil {
+				noteUncertainCommit(mgr, t.SourceName, copyErr)
 				return fmt.Errorf("table %s chunk %d: %w", t.SourceName, chunk.Index, copyErr)
 			}
 			copied += count
@@ -721,28 +726,27 @@ func copyFromSource(ctx context.Context, source dbQuerier, pool *pgxpool.Pool, t
 
 	rs := newRowSource(rows, table, src, typeMap, logLevel)
 
-	target := pgx.Identifier{pgSchema, table.PGName}
-	if record == nil {
-		count, err := conn.Conn().CopyFrom(ctx, target, pgColumns, rs)
-		if err != nil {
-			return 0, fmt.Errorf("copy: %w", err)
-		}
-		return count, nil
-	}
-
+	// An explicit transaction leaves only the commit in doubt: a failure before it
+	// has committed nothing, so the COPY can safely be repeated.
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin copy: %w", err)
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	count, err := tx.CopyFrom(ctx, target, pgColumns, rs)
+	count, err := tx.CopyFrom(ctx, pgx.Identifier{pgSchema, table.PGName}, pgColumns, rs)
 	if err != nil {
 		return 0, fmt.Errorf("copy: %w", err)
 	}
-	if err := record(ctx, tx, count); err != nil {
-		return 0, err
+	if record != nil {
+		if err := record(ctx, tx, count); err != nil {
+			return 0, err
+		}
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commitCopy(ctx, tx); err != nil {
+		// With a ledger the target itself says whether the rows are there.
+		if record == nil && !commitRolledBack(err) {
+			return 0, &uncertainCommitError{err: err}
+		}
 		return 0, fmt.Errorf("commit copy: %w", err)
 	}
 	return count, nil

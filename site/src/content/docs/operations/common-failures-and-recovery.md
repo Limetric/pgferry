@@ -27,6 +27,8 @@ Press `Ctrl+C` a second time to abort immediately. That skips the checkpoint sav
 
 Connection-level failures during the data copy — a dropped socket, a managed-database failover, a target briefly refusing connections — are retried automatically with exponential backoff before the run is failed. Each chunk is copied in its own transaction and rolls back cleanly on error, so a retried chunk cannot duplicate rows.
 
+The one exception is a connection that fails while that transaction is committing: the rows may or may not be there. pgferry does not retry such a copy. The run fails and says so, and you check the target table before running again, emptying it (or recreating the schema) if the rows arrived. With `resume = true` in `data_only`, the checkpoint keeps that table marked and the next run refuses it. A full migration with `resume = true` needs no check, because its ledger records what was committed: run it again.
+
 Retries apply to the parallel copy path. `source_snapshot_mode = "single_tx"` holds one long-lived source transaction, and reconnecting would silently replace its snapshot, so a lost connection there fails the run instead — rerun with `resume = true`.
 
 Errors that will not fix themselves (a missing relation, a type or constraint violation) fail immediately rather than burning retries.
