@@ -79,7 +79,7 @@ func migrateDataParallel(ctx context.Context, cfg migrateDataConfig) error {
 		return fmt.Errorf("save checkpoint: %w", err)
 	}
 	if cfg.DiscardUnrecordedRows {
-		if err := discardPendingRows(ctx, cfg.Pool, cfg.PGSchema, workItems); err != nil {
+		if err := discardPendingRows(ctx, cfg, workItems); err != nil {
 			return err
 		}
 	}
@@ -138,7 +138,7 @@ type migrationWorkItem struct {
 }
 
 // discardPendingRows runs discardChunkRows once per chunked table in workItems.
-func discardPendingRows(ctx context.Context, exec statementExecutor, pgSchema string, workItems []migrationWorkItem) error {
+func discardPendingRows(ctx context.Context, cfg migrateDataConfig, workItems []migrationWorkItem) error {
 	for start := 0; start < len(workItems); {
 		first := workItems[start]
 		var chunks []Chunk
@@ -147,7 +147,7 @@ func discardPendingRows(ctx context.Context, exec statementExecutor, pgSchema st
 			chunks = append(chunks, workItems[end].Chunk)
 		}
 		if first.ChunkKey != nil {
-			if err := discardChunkRows(ctx, exec, pgSchema, first.Table, *first.ChunkKey, chunks); err != nil {
+			if err := discardChunkRows(ctx, cfg.Pool, cfg.Src, cfg.TypeMap, cfg.PGSchema, first.Table, *first.ChunkKey, chunks); err != nil {
 				return err
 			}
 		}
@@ -481,7 +481,7 @@ func migrateDataSingleTx(ctx context.Context, cfg migrateDataConfig) error {
 			return fmt.Errorf("save checkpoint: %w", err)
 		}
 		if cfg.DiscardUnrecordedRows {
-			if err := discardChunkRows(ctx, cfg.Pool, cfg.PGSchema, t, *key, chunksToCopy); err != nil {
+			if err := discardChunkRows(ctx, cfg.Pool, cfg.Src, cfg.TypeMap, cfg.PGSchema, t, *key, chunksToCopy); err != nil {
 				return err
 			}
 		}

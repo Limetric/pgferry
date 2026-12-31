@@ -404,11 +404,12 @@ func runMigrationWithConfig(cfg *MigrationConfig, opts MigrateOptions) (err erro
 	var interrupted *CheckpointState
 	if resumableFull {
 		stage = "schema"
-		unlock, err := lockResumeTarget(ctx, pgPool, cfg.Schema)
+		lockedCtx, unlock, err := lockResumeTarget(ctx, pgPool, cfg.Schema)
 		if err != nil {
 			return err
 		}
 		defer unlock()
+		ctx = lockedCtx
 		interrupted, err = loadInterruptedRun(ctx, pgPool, checkpointFile, cfg.Schema, resumeCompatibility)
 		if err != nil {
 			return err

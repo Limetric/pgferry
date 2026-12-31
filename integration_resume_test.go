@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Both resume scenarios go through runMigration, because the bug they guard
@@ -178,7 +179,7 @@ before_data = ["before_data.sql"]
 	expectRefusal(cfgPath, "does not belong")
 	exec(fmt.Sprintf("COMMENT ON SCHEMA {{schema}} IS '%s'", marker))
 
-	unlock, err := lockResumeTarget(ctx, pool, pgSchema)
+	_, unlock, err := lockResumeTarget(ctx, pool, pgSchema)
 	if err != nil {
 		t.Fatalf("lock target: %v", err)
 	}
@@ -214,5 +215,90 @@ before_data = ["before_data.sql"]
 	exec("DROP SCHEMA {{schema}} CASCADE")
 	if err := runMigrationFromConfigExpectError(t, cfgPath); !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("run error = %v, want a refusal for the missing schema", err)
+	}
+}
+
+func TestIntegration_SQLite_ResumeLockSurvivesLostConnection(t *testing.T) {
+	pgDSN := os.Getenv("POSTGRES_DSN")
+	if pgDSN == "" {
+		t.Skip("POSTGRES_DSN env var required")
+	}
+	ctx := context.Background()
+	pool := openIntegrationPGPool(t, pgDSN)
+	t.Cleanup(pool.Close)
+	pgSchema := integrationSchemaName("inttest_resume_lock")
+
+	previous := resumeLockCheckInterval
+	resumeLockCheckInterval = 20 * time.Millisecond
+	t.Cleanup(func() { resumeLockCheckInterval = previous })
+
+	runCtx, release, err := lockResumeTarget(ctx, pool, pgSchema)
+	if err != nil {
+		t.Fatalf("lock target: %v", err)
+	}
+	defer release()
+
+	// backend returns the pid holding (or waiting for) the lock, or 0.
+	backend := func(granted bool) int {
+		t.Helper()
+		var pid int
+		if err := pool.QueryRow(ctx, `SELECT coalesce(max(pid), 0) FROM pg_locks
+WHERE locktype = 'advisory' AND objsubid = 2 AND granted = $2
+	AND objid::bigint = (hashtext($1)::bigint & 4294967295)`, pgSchema, granted).Scan(&pid); err != nil {
+			t.Fatalf("read pg_locks: %v", err)
+		}
+		return pid
+	}
+	waitFor := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !done(); {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	terminate := func(pid int) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, "SELECT pg_terminate_backend($1)", pid); err != nil {
+			t.Fatalf("terminate backend: %v", err)
+		}
+	}
+
+	first := backend(true)
+	terminate(first)
+	waitFor("the lock to be taken again", func() bool {
+		pid := backend(true)
+		return pid != 0 && pid != first
+	})
+	if err := runCtx.Err(); err != nil {
+		t.Fatalf("run cancelled after regaining the lock: %v", err)
+	}
+
+	// A queued waiter gets the lock the moment its holder dies.
+	rival, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire rival: %v", err)
+	}
+	conn := rival.Hijack()
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, "BEGIN"); err != nil {
+		t.Fatalf("begin rival: %v", err)
+	}
+	locked := make(chan error, 1)
+	go func() {
+		_, err := conn.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('pgferry resume'), hashtext($1))", pgSchema)
+		locked <- err
+	}()
+	waitFor("the rival to queue", func() bool { return backend(false) != 0 })
+	terminate(backend(true))
+	if err := <-locked; err != nil {
+		t.Fatalf("rival lock: %v", err)
+	}
+
+	select {
+	case <-runCtx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("run not cancelled although another one holds the lock")
 	}
 }
