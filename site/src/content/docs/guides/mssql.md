@@ -50,7 +50,7 @@ With the MSSQL side understood, these destination playbooks add the provider con
 
 ## Source is Azure SQL Database?
 
-Azure SQL Database runs the same T-SQL engine, but its access, encryption, and snapshot-isolation setup are Azure's own. These guides are Azure-specific playbooks, not generic MSSQL pages:
+Azure SQL Database runs the same T-SQL engine, but its access and encryption setup are Azure's own. These guides are Azure-specific playbooks, not generic MSSQL pages:
 
 - [Azure SQL to Supabase](/guides/azure-sql-to-supabase/)
 - [Azure SQL to Neon](/guides/azure-sql-to-neon/)

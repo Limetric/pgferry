@@ -8,7 +8,7 @@ MySQL is the richest source pgferry handles — enums, sets, unsigned types, gen
 ## Start here
 
 - [minimal-safe example](/examples/mysql/minimal-safe/) — the gentle first rehearsal
-- [chunked-resume example](/examples/mysql/chunked-resume/) — for when starting over would really hurt
+- [chunked-resume example](/examples/mysql/chunked-resume/) — chunking and checkpoints for large tables (a CLI rerun of a full migration cannot resume yet, [#329](https://github.com/Limetric/pgferry/issues/329))
 - [hooks example](/examples/mysql/hooks/) — if `plan` flags manual follow-up work
 
 ## MySQL-specific options to decide deliberately

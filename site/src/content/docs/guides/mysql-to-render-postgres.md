@@ -13,16 +13,15 @@ Use this guide when you have a live MySQL database and want it on a Render-hoste
 
 ## Why use pgferry instead of generic pgloader advice
 
-`pgloader` is the common "mysql to render postgres" recommendation, and it struggles once real workloads are involved:
+`pgloader` is the usual "mysql to render postgres" suggestion. With `pgferry` you get:
 
-- No resume — a drop mid-load means starting over. `pgferry` checkpoints and resumes.
 - MySQL enums, sets, unsigned integers, `tinyint(1)`, and zero dates are explicit knobs in `pgferry`.
-- `pgferry` streams with chunked, parallel `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight surfacing skipped indexes, generated columns, and required extensions first.
+- `pgferry` streams with chunked `COPY` and runs a [`plan`](/operations/how-to-read-plan-output/) preflight surfacing skipped indexes, generated columns, and required extensions first.
 - `pgferry` creates objects as the connecting role — no ownership/`SET ROLE` errors against Render's non-superuser role.
 
 ## Destination prerequisites
 
-- A Render Postgres instance. Render auto-generates the database name and user at creation, and these are **immutable** afterward — read them from the instance's **Connect** menu.
+- A Render Postgres instance. You can set the database name and user at creation (Render generates them otherwise), and they are **immutable** afterward — read them from the instance's **Connect** menu.
 - **Do not use a Free instance for production data.** Free Postgres instances expire 30 days after creation and are capped at 1 GB with no backups. Use a paid instance type sized for your dataset.
 - Render's role is **not a superuser** but owns its database — it can `CREATE SCHEMA`, create tables/indexes/FKs/sequences, and `CREATE EXTENSION` for Render's allow-listed extensions. That covers everything pgferry needs.
 
@@ -32,7 +31,6 @@ Use this guide when you have a live MySQL database and want it on a Render-hoste
 schema = "app"
 on_schema_exists = "error"
 unlogged_tables = false
-resume = true
 validation = "row_count"
 chunk_size = 100000
 source_snapshot_mode = "single_tx"
@@ -52,7 +50,9 @@ set_mode = "text"
 sanitize_json_null_bytes = true
 ```
 
-`resume = true` requires `unlogged_tables = false` (see the [configuration reference](/reference/configuration/#important-incompatibilities)).
+`resume` is left off on purpose: a rerun of a full migration currently stops at the existing schema, so it cannot continue from the checkpoint ([#329](https://github.com/Limetric/pgferry/issues/329)). `unlogged_tables = false` keeps loaded rows durable if the server restarts or fails over during the run.
+
+`source_snapshot_mode = "single_tx"` gives one consistent read view of a live source. It copies tables one at a time; if source writes are paused, `"none"` copies them in parallel.
 
 ## Render DSN, TLS, and firewall notes
 
@@ -84,7 +84,7 @@ Decide these on the MySQL side (full detail in the [MySQL guide](/guides/mysql/)
 - `widen_unsigned_integers` / `add_unsigned_checks` — preserve unsigned ranges.
 - `zero_date_mode` — `0000-00-00` → `NULL` or error.
 - Generated columns copy as values; `FULLTEXT`, prefix, and expression indexes are reported and skipped.
-- `ci_as_citext = true` needs the `citext` extension (`CREATE EXTENSION` works for Render's supported set).
+- `ci_as_citext = true` needs the `citext` extension (Render supports it, and pgferry creates it automatically when a column needs it).
 
 ## Step-by-step MySQL to Render Postgres migration flow
 
@@ -93,11 +93,12 @@ Decide these on the MySQL side (full detail in the [MySQL guide](/guides/mysql/)
 3. Generate a config with `pgferry wizard` or start from the snippet above.
 4. Export `PGFERRY_SOURCE_DSN` and `PGFERRY_TARGET_DSN`.
 5. Run `pgferry plan migration.toml` and resolve every warning.
-6. Run `pgferry migrate migration.toml`; rerun on interruption (`resume = true`).
+6. Run `pgferry migrate migration.toml`. If a run fails after creating the schema, drop that schema before running again. Only drop a schema that a pgferry run created: if the first run stopped because `app` already existed, it holds something else, so set a different `schema`.
 7. Recreate views, routines, and triggers via [hooks](/reference/hooks/).
 
 ## Validation and cutover checklist
 
+- pgferry copies what it reads and does not replicate later changes. Stop writes to the source before the final run, and keep them stopped until the application uses the new database.
 - `pgferry validate migration.toml` re-runs validation without redoing DDL or `COPY`.
 - Confirm required extensions are enabled (`CREATE EXTENSION` for anything `plan` flagged).
 - Always load into the **primary**, never a read replica.
@@ -111,7 +112,7 @@ Decide these on the MySQL side (full detail in the [MySQL guide](/guides/mysql/)
 | Connection times out from your host | Inbound IP not allow-listed | Add your IP to the instance's inbound rules |
 | `no encryption` / SSL required | Missing TLS | Append `?sslmode=require` |
 | Can't resolve the `dpg-...-a` host | Used the internal URL externally | Use the External Database URL |
-| Data gone after a month | Loaded into a Free instance | Use a paid instance for production |
+| Database inaccessible after 30 days | Loaded into a Free instance | Upgrade within the 14-day grace period, or it is deleted |
 | `too many connections` | `workers` above the instance limit | Lower `workers`/`index_workers` or size up |
 
 See [common failures and recovery](/operations/common-failures-and-recovery/).
