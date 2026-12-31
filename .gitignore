@@ -60,3 +60,6 @@ Thumbs.db
 
 # Diff scaffolding written by the automated PR review workflows
 .review-scope/
+
+# Python test runs for the review scripts
+__pycache__/

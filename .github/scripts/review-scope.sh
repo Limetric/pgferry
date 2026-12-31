@@ -116,7 +116,7 @@ commits are settled: do not re-review them, and do not report findings in them.
 The diff you must review -- only the commits added since that point -- is in
 \`.review-scope/review.diff\` in the checkout.
 
-Read the full pull request diff (\`gh pr diff $PR_NUMBER\`) and any file in the
+Read the full pull request diff (\`.review-scope/pr.diff\`) and any file in the
 repository for the context you need to judge those commits, but report a finding
 only when it is anchored to a line changed in \`.review-scope/review.diff\`. Code
 an earlier round left unremarked is out of scope, even if you would flag it now.
@@ -153,19 +153,12 @@ EOF
   )
 fi
 
-# Collapse superseded review comments so the thread shows one live review.
-jq -r --arg m "<!-- $MARKER " '
-  .[] | select(.user.type == "Bot" and (.body | contains($m))) | .node_id
-' "$comments_json" | while read -r node_id; do
-  [ -n "$node_id" ] || continue
-  gh api graphql -F id="$node_id" -f query='
-    mutation($id: ID!) {
-      minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) {
-        minimizedComment { isMinimized }
-      }
-    }' >/dev/null 2>&1 ||
-    echo "::warning::Could not collapse previous review comment $node_id"
-done
+# The reviews this round supersedes. They are collapsed by
+# collapse-reviews.sh once this round's review is posted, so a run that fails
+# before then leaves them readable.
+prior_ids=$(jq -r --arg m "<!-- $MARKER " '
+  [.[] | select(.user.type == "Bot" and (.body | contains($m))) | .node_id] | join(" ")
+' "$comments_json")
 
 out should-review true
 out round "$round"
@@ -173,3 +166,4 @@ out diff-base "$diff_base"
 out marker-line "<!-- $MARKER sha=$HEAD_SHA round=$round -->"
 out_multiline scope-instructions "$scope"
 out_multiline prior-findings "$prior_block"
+out prior-review-ids "$prior_ids"
