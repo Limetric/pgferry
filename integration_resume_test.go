@@ -169,6 +169,20 @@ before_data = ["before_data.sql"]
 	}
 	ledger := newResumeLedger(pgSchema, state.SchemaMarker)
 
+	// Both the interrupted run and what a resume rebuilds from the ledger keep
+	// the planned chunk count.
+	wantChunkCount := func(state *CheckpointState) {
+		t.Helper()
+		if got := state.tableCheckpoint("resume_events").ChunkCount; got != 4 {
+			t.Fatalf("planned chunks = %d, want 4", got)
+		}
+	}
+	wantChunkCount(state)
+	if err := ledger.restore(ctx, pool, state); err != nil {
+		t.Fatalf("restore from ledger: %v", err)
+	}
+	wantChunkCount(state)
+
 	// A hard crash can leave the file behind what was committed, and a one-pass
 	// copy marked in flight. Here the audit copy never committed.
 	for _, tc := range state.Tables {

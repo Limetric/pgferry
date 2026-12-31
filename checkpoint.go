@@ -234,15 +234,17 @@ func (cs *CheckpointState) recordChunk(tableName string, chunk Chunk, rowsCopied
 	tc.TotalRowsCopied += rowsCopied
 }
 
-// recordKeyRange stores the chunk key's MIN/MAX for a table so a later resume can
-// detect that the source key range moved.
-func (cs *CheckpointState) recordKeyRange(tableName string, min, max int64) {
+// recordPlan stores what a table's chunk plan was built over: the chunk key's
+// MIN/MAX, so a later resume can detect that the source key range moved, and the
+// number of chunks, which `checkpoint status` reports progress against.
+func (cs *CheckpointState) recordPlan(tableName string, min, max int64, chunkCount int) {
 	tc, ok := cs.Tables[tableName]
 	if !ok {
 		tc = &TableCheckpoint{CompletedChunks: make(map[int]ChunkResult)}
 		cs.Tables[tableName] = tc
 	}
 	tc.KeyRange = &CheckpointKeyRange{Min: min, Max: max}
+	tc.ChunkCount = chunkCount
 }
 
 // recordFullTable records a completed full-table copy in the checkpoint state.
@@ -491,7 +493,7 @@ func (m *persistentCheckpointManager) PrepareTablePlan(tableName string, min, ma
 	}
 
 	m.mu.Lock()
-	m.state.recordKeyRange(tableName, min, max)
+	m.state.recordPlan(tableName, min, max, len(chunks))
 	m.dirty = true
 	m.mu.Unlock()
 	return nil
