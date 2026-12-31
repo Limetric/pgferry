@@ -32,6 +32,8 @@ jobs:
           go vet ./...
           go tool staticcheck ./...
           go test ./... -count=1
+      - name: Test review scripts
+        run: python3 -m unittest discover -s .github/scripts -v
 
   site:
     runs-on: ubuntu-latest
